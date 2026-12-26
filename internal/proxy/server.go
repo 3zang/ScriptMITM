@@ -315,6 +315,10 @@ func (p *Proxy) handle(w http.ResponseWriter, r *http.Request) {
 	if clientIP == "" {
 		clientIP = remoteIPAddr(r.RemoteAddr)
 	}
+	if !p.allowedClient(clientIP) {
+		http.Error(w, "client is not allowed", http.StatusForbidden)
+		return
+	}
 	hostHeader := strings.TrimSpace(r.Host)
 	hostname := certchain.NormalizeHost(hostHeader)
 	if scheme == "https" && meta.SNI != "" {

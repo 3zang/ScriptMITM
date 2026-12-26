@@ -1,7 +1,9 @@
 package proxy
 
 import (
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 )
 
@@ -35,5 +37,20 @@ func TestIsStreamingResponse(t *testing.T) {
 				t.Fatalf("isStreamingResponse(%q) = %v, want %v", tt.contentType, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestHandleRejectsClientOutsideInterceptClients(t *testing.T) {
+	_, network, err := net.ParseCIDR("192.168.0.0/24")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &Proxy{clients: []*net.IPNet{network}}
+	req := httptest.NewRequest(http.MethodGet, "http://example.com/", nil)
+	req.RemoteAddr = "198.51.100.10:12345"
+	rec := httptest.NewRecorder()
+	p.handle(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusForbidden)
 	}
 }
