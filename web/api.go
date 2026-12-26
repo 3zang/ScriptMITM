@@ -37,6 +37,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"deviceCount":     len(s.store.Devices()),
 		"wsClients":       s.hub.Count(),
 		"adminUser":       s.cfg.AdminUser,
+		"settings":        s.settings.Get(),
 		"maxBodyBytes":    s.cfg.MaxBodyBytes,
 		"maxDecompressed": s.cfg.MaxDecompressedBytes,
 		"network": map[string]any{
@@ -53,6 +54,37 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 			"httpsListen":          s.cfg.HTTPSListen,
 		},
 	})
+}
+
+func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, s.settings.Get())
+	case http.MethodPut, http.MethodPost:
+		var payload struct {
+			InferDomain *bool `json:"inferDomain"`
+		}
+		if err := decodeJSON(r, &payload, 16*1024); err != nil {
+			writeAPIError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if payload.InferDomain == nil {
+			writeAPIError(w, http.StatusBadRequest, "inferDomain 不能为空")
+			return
+		}
+		previous := s.settings.Get()
+		updated, err := s.settings.SetInferDomain(*payload.InferDomain)
+		if err != nil {
+			writeAPIError(w, http.StatusInternalServerError, "保存设置失败: "+err.Error())
+			return
+		}
+		if updated != previous {
+			s.hub.Broadcast("settings_changed", updated)
+		}
+		writeJSON(w, http.StatusOK, updated)
+	default:
+		writeAPIError(w, http.StatusMethodNotAllowed, "method not allowed")
+	}
 }
 
 func (s *Server) handleFlows(w http.ResponseWriter, r *http.Request) {

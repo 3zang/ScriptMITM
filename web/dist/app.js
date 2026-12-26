@@ -12,6 +12,7 @@ const state = {
   devices: [],
   rules: [],
   status: null,
+  settings: {inferDomain: true},
   detail: null,
   drawerTab: 'overview',
   editingRule: null,
@@ -303,6 +304,7 @@ function isIPAddress(value) {
 }
 
 function originDomain(flow) {
+  if (!state.settings.inferDomain) return '';
   if (!flow || !isIPAddress(flow.host)) return '';
   const tls = flow.tls || {};
   const clean = value => String(value || '').trim().replace(/\.$/, '');
@@ -317,6 +319,33 @@ function originDomain(flow) {
   const domainLike = name => /^(?:\*\.)?[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i.test(name);
   return names.find(name => !name.includes('*') && domainLike(name)) ||
     names.find(domainLike) || names.find(name => !name.includes('*')) || names[0] || '';
+}
+
+function applySettings(data, options) {
+  state.settings = Object.assign({inferDomain: true}, state.settings || {}, data || {});
+  const toggle = $('inferDomainToggle');
+  if (toggle) toggle.checked = !!state.settings.inferDomain;
+  if (options && options.rerender) rerenderDomainViews();
+}
+
+async function loadSettings() {
+  const data = await api('/api/settings');
+  applySettings(data, {rerender: true});
+}
+
+function rerenderDomainViews() {
+  if (state.view === 'overview') {
+    $('recentFlowsBody').innerHTML = state.recentFlows.length
+      ? state.recentFlows.map(f => flowRow(f, false)).join('')
+      : '<tr><td colspan="7" class="empty-cell">还没有捕获到请求。请确认 iPhone 网关已指向本容器 IP。</td></tr>';
+  } else if (state.view === 'flows') {
+    renderFlows();
+  }
+  if (state.detail) {
+    $('drawerTitle').textContent = (state.detail.method || '') + ' ' + (originDomain(state.detail) || state.detail.host || '');
+    renderDrawer();
+  }
+  if (state.view === 'rules' && state.selectedRuleId) renderRuleLogs();
 }
 
 function statusClass(status) {
@@ -427,6 +456,7 @@ function showApp(session) {
   $('loginView').classList.add('hidden');
   $('appView').classList.remove('hidden');
   $('currentUser').textContent = (session && session.user) || 'admin';
+  loadSettings().catch(() => {});
   connectWebSocket();
   switchView(state.view);
   clearInterval(state.statusTimer);
@@ -457,6 +487,7 @@ function switchView(view) {
 async function loadStatus() {
   const data = await api('/api/status');
   state.status = data;
+  if (data.settings) applySettings(data.settings, {rerender: true});
   $('versionLabel').textContent = 'v' + (data.version || '0.1.0');
   $('statFlows').textContent = data.flowCount || 0;
   $('statDevices').textContent = data.deviceCount || 0;
@@ -1316,6 +1347,10 @@ function scheduleRuleLogsRefresh() {
 }
 
 function handleRealtimeEvent(type, data) {
+  if (type === 'settings_changed' && data) {
+    applySettings(data, {rerender: true});
+    return;
+  }
   if (type === 'flow' && data) {
     state.recentFlows.unshift(data);
     if (state.recentFlows.length > 12) state.recentFlows.pop();
@@ -1384,6 +1419,22 @@ function bindEvents() {
   $('logoutButton').addEventListener('click', async () => {
     try { await api('/api/logout', {method: 'POST'}); } catch (_) {}
     showLogin();
+  });
+
+  $('inferDomainToggle').addEventListener('change', async (event) => {
+    const toggle = event.target;
+    const next = toggle.checked;
+    toggle.disabled = true;
+    try {
+      const data = await api('/api/settings', {method: 'PUT', body: {inferDomain: next}});
+      applySettings(data, {rerender: true});
+      toast(next ? '已开启推断域名' : '已关闭推断域名');
+    } catch (err) {
+      toggle.checked = !next;
+      toast(err.message, 'error');
+    } finally {
+      toggle.disabled = false;
+    }
   });
 
   $('rulesNavButton').addEventListener('click', () => {

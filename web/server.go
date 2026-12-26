@@ -16,29 +16,36 @@ import (
 )
 
 type Server struct {
-	cfg     config.Config
-	store   *flow.Store
-	hub     *flow.Hub
-	rules   *rules.Store
-	engine  *rules.Engine
-	auth    *authManager
-	mux     *http.ServeMux
-	started time.Time
+	cfg      config.Config
+	store    *flow.Store
+	hub      *flow.Hub
+	rules    *rules.Store
+	engine   *rules.Engine
+	settings *settingsStore
+	auth     *authManager
+	mux      *http.ServeMux
+	started  time.Time
 
 	mu     sync.Mutex
 	server *http.Server
 }
 
 func New(cfg config.Config, store *flow.Store, hub *flow.Hub, ruleStore *rules.Store, engine *rules.Engine) *Server {
+	settings, err := newSettingsStore(cfg.DataDir)
+	if err != nil {
+		log.Printf("warning: load console settings: %v; using defaults", err)
+		settings = defaultSettingsStore(cfg.DataDir)
+	}
 	s := &Server{
-		cfg:     cfg,
-		store:   store,
-		hub:     hub,
-		rules:   ruleStore,
-		engine:  engine,
-		auth:    newAuthManager(cfg),
-		mux:     http.NewServeMux(),
-		started: time.Now(),
+		cfg:      cfg,
+		store:    store,
+		hub:      hub,
+		rules:    ruleStore,
+		engine:   engine,
+		settings: settings,
+		auth:     newAuthManager(cfg),
+		mux:      http.NewServeMux(),
+		started:  time.Now(),
 	}
 	s.routes()
 	return s
@@ -101,6 +108,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/logout", s.auth.logout)
 	s.mux.HandleFunc("/api/session", s.auth.session)
 	s.mux.Handle("/api/status", s.auth.require(http.HandlerFunc(s.handleStatus)))
+	s.mux.Handle("/api/settings", s.auth.require(http.HandlerFunc(s.handleSettings)))
 	s.mux.Handle("/api/flows", s.auth.require(http.HandlerFunc(s.handleFlows)))
 	s.mux.Handle("/api/flows/", s.auth.require(http.HandlerFunc(s.handleFlowByID)))
 	s.mux.Handle("/api/devices", s.auth.require(http.HandlerFunc(s.handleDevices)))

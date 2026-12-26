@@ -76,6 +76,13 @@
           <p id="pageSubtitle" class="muted">网关状态与最近流量</p>
         </div>
         <div class="topbar-actions">
+          <label class="infer-domain-control" title="使用上游证书 CN/SAN 推断裸 IP 的域名；关闭后显示真实 Host/IP">
+            <span class="muted">推断域名</span>
+            <span class="switch">
+              <input id="inferDomainToggle" type="checkbox" checked aria-label="开启推断域名">
+              <span></span>
+            </span>
+          </label>
           <label class="theme-control">
             <span class="muted">主题</span>
             <select class="theme-select" data-theme-select aria-label="主题">
