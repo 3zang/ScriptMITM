@@ -36,6 +36,7 @@ type Proxy struct {
 	transport   *http.Transport
 	clients     []*net.IPNet
 	passthrough *passthroughCache
+	rejected    *rejectionCache
 	started     time.Time
 
 	mu          sync.Mutex
@@ -67,6 +68,7 @@ func New(cfg config.Config, certs *certchain.Provider, store *flow.Store, hub *f
 		transport:   newUpstreamTransport(),
 		clients:     clients,
 		passthrough: newPassthroughCache(cfg.PassthroughTTL),
+		rejected:    newRejectionCache(5 * time.Minute),
 		started:     time.Now(),
 	}, nil
 }
@@ -184,40 +186,67 @@ func (p *Proxy) prepareTLSConn(raw net.Conn) (net.Conn, bool) {
 	if err != nil || isDirectListenAddr(origDst, p.cfg.HTTPSPort(), p.cfg.ContainerIP) {
 		origDst = nil
 	}
-	rawHello, sni, err := readClientHello(raw, 64*1024)
-	if err != nil {
-		_ = raw.Close()
-		return nil, false
-	}
-	if sni == "" && origDst != nil {
-		sni = origDst.IP.String()
-	}
-	if sni == "" {
-		_ = raw.Close()
-		return nil, false
-	}
 	port := 443
 	if origDst != nil && origDst.Port > 0 {
 		port = origDst.Port
 	}
 	start := time.Now()
+	rawHello, hello, readErr := readClientHello(raw, maxClientHelloBytes)
+	if readErr != nil {
+		reason := "ClientHello parse failed: " + readErr.Error() + "; passthrough"
+		p.recordPassthroughFlow(clientIP, "", origDst, port, 0, certchain.OriginInfo{}, reason, start)
+		p.relayPassthrough(raw, rawHello, "", origDst, port)
+		return nil, false
+	}
+	if !hello.IsTLS {
+		p.recordPassthroughFlow(clientIP, "", origDst, port, 0, certchain.OriginInfo{}, "non-TLS traffic on HTTPS port; passthrough", start)
+		p.relayPassthrough(raw, rawHello, "", origDst, port)
+		return nil, false
+	}
+	host := normalizeSNI(hello.ServerName)
+	if hello.HasECH {
+		p.recordPassthroughFlow(clientIP, host, origDst, port, 0, certchain.OriginInfo{}, "ECH enabled; passthrough", start)
+		p.relayPassthrough(raw, rawHello, host, origDst, port)
+		return nil, false
+	}
+	if host == "" {
+		reason := "no usable domain SNI; passthrough"
+		if strings.TrimSpace(hello.ServerName) != "" {
+			reason = "SNI is not a usable domain; passthrough"
+		}
+		p.recordPassthroughFlow(clientIP, "", origDst, port, 0, certchain.OriginInfo{}, reason, start)
+		p.relayPassthrough(raw, rawHello, "", origDst, port)
+		return nil, false
+	}
+	if domainAllowed(host, p.cfg.MITMBypassDomains) {
+		p.recordPassthroughFlow(clientIP, host, origDst, port, 0, certchain.OriginInfo{}, "bypass host list; passthrough", start)
+		p.relayPassthrough(raw, rawHello, host, origDst, port)
+		return nil, false
+	}
 	if p.cfg.PassthroughOnFailure {
-		if originCount, originInfo, ok := p.passthrough.Get(clientIP, sni); ok {
-			p.recordPassthroughFlow(clientIP, sni, port, originCount, originInfo, "cached passthrough after previous MITM failure", start)
-			p.relayPassthrough(raw, rawHello, sni, origDst, port)
+		if p.rejected != nil && p.rejected.Has(clientIP, host) {
+			p.recordPassthroughFlow(clientIP, host, origDst, port, 0, certchain.OriginInfo{}, "cached passthrough after client rejected MITM certificate", start)
+			p.relayPassthrough(raw, rawHello, host, origDst, port)
 			return nil, false
+		}
+		if p.passthrough != nil {
+			if originCount, originInfo, ok := p.passthrough.Get(clientIP, host); ok {
+				p.recordPassthroughFlow(clientIP, host, origDst, port, originCount, originInfo, "cached passthrough after previous MITM failure", start)
+				p.relayPassthrough(raw, rawHello, host, origDst, port)
+				return nil, false
+			}
 		}
 	}
 
 	fetchCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	cert, originCount, originInfo, fetchErr := p.certs.CertificateForHost(fetchCtx, sni, port)
+	cert, originCount, originInfo, fetchErr := p.certs.CertificateForHost(fetchCtx, host, port)
 	cancel()
 	if fetchErr != nil {
-		if p.cfg.PassthroughOnFailure {
-			p.passthrough.Add(clientIP, sni, originCount, originInfo)
+		if p.cfg.PassthroughOnFailure && p.passthrough != nil {
+			p.passthrough.Add(clientIP, host, originCount, originInfo)
 		}
-		p.recordPassthroughFlow(clientIP, sni, port, originCount, originInfo, "MITM certificate chain fetch failed: "+fetchErr.Error(), start)
-		p.relayPassthrough(raw, rawHello, sni, origDst, port)
+		p.recordPassthroughFlow(clientIP, host, origDst, port, originCount, originInfo, "MITM certificate chain fetch failed: "+fetchErr.Error(), start)
+		p.relayPassthrough(raw, rawHello, host, origDst, port)
 		return nil, false
 	}
 
@@ -231,16 +260,16 @@ func (p *Proxy) prepareTLSConn(raw net.Conn) (net.Conn, bool) {
 	handshakeErr := tlsConn.HandshakeContext(handshakeCtx)
 	cancel()
 	if handshakeErr != nil {
-		if p.cfg.PassthroughOnFailure {
-			p.passthrough.Add(clientIP, sni, originCount, originInfo)
+		if p.cfg.PassthroughOnFailure && p.rejected != nil {
+			p.rejected.Add(clientIP, host)
 		}
-		p.recordTLSHandshakeFailure(clientIP, sni, port, originCount, originInfo, handshakeErr, start)
+		p.recordTLSHandshakeFailure(clientIP, host, port, originCount, originInfo, handshakeErr, start)
 		_ = tlsConn.Close()
 		return nil, false
 	}
 	prefixed.meta = &connMeta{
 		Scheme: "https", ClientIP: clientIP, OrigDst: origDst,
-		SNI: sni, OriginCerts: originCount,
+		SNI: host, OriginCerts: originCount,
 		OriginCommonName: originInfo.CommonName,
 		OriginDNSNames:   append([]string(nil), originInfo.DNSNames...),
 	}
@@ -249,27 +278,48 @@ func (p *Proxy) prepareTLSConn(raw net.Conn) (net.Conn, bool) {
 
 func (p *Proxy) relayPassthrough(raw net.Conn, rawHello []byte, host string, origDst *net.TCPAddr, port int) {
 	defer raw.Close()
-	dialAddr := net.JoinHostPort(host, strconv.Itoa(port))
-	if origDst != nil {
+	dialAddr := ""
+	if origDst != nil && origDst.IP != nil {
 		dialAddr = origDst.String()
+	} else if host != "" && port > 0 {
+		dialAddr = net.JoinHostPort(host, strconv.Itoa(port))
+	}
+	if dialAddr == "" {
+		return
 	}
 	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 	upstream, err := dialer.Dial("tcp", dialAddr)
 	if err != nil {
+		log.Printf("passthrough dial %s for %s failed: %v", dialAddr, remoteIP(raw.RemoteAddr()), err)
 		return
 	}
 	defer upstream.Close()
-	if _, err := upstream.Write(rawHello); err != nil {
-		return
+	if len(rawHello) > 0 {
+		if _, err := upstream.Write(rawHello); err != nil {
+			log.Printf("passthrough replay to %s failed: %v", dialAddr, err)
+			return
+		}
 	}
 	relayBidirectional(raw, upstream)
 }
 
-func (p *Proxy) recordPassthroughFlow(clientIP, host string, port, originCerts int, originInfo certchain.OriginInfo, reason string, start time.Time) {
+func (p *Proxy) recordPassthroughFlow(clientIP, host string, origDst *net.TCPAddr, port, originCerts int, originInfo certchain.OriginInfo, reason string, start time.Time) {
+	displayHost := host
+	if displayHost == "" && origDst != nil && origDst.IP != nil {
+		displayHost = origDst.IP.String()
+	}
+	urlValue := ""
+	if displayHost != "" {
+		urlHost := displayHost
+		if port > 0 && port != 443 {
+			urlHost = net.JoinHostPort(displayHost, strconv.Itoa(port))
+		}
+		urlValue = "https://" + urlHost + "/"
+	}
 	f := &flow.Flow{
 		ID: newFlowID(), Timestamp: start.UTC(), ClientIP: clientIP, Scheme: "https",
-		Protocol: "tls", Method: "TLS", Host: host, Port: port, Path: "/",
-		URL: "https://" + host + "/", Passthrough: true, Intercepted: false,
+		Protocol: "tls", Method: "TLS", Host: displayHost, Port: port, Path: "/",
+		URL: urlValue, Passthrough: true, Intercepted: false,
 		TLS: flow.TLSInfo{
 			ServerName:       host,
 			OriginCerts:      originCerts,

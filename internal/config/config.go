@@ -14,6 +14,22 @@ import (
 
 const Version = "0.1.0"
 
+var defaultMITMBypassDomains = []string{
+	"apple.com",
+	"icloud.com",
+	"icloud.com.cn",
+	"apple.com.cn",
+	"mzstatic.com",
+	"apple-cloudkit.com",
+	"cdn-apple.com",
+	"aaplimg.com",
+	"itunes.com",
+	"icloud-content.com",
+	"apple-dns.net",
+	"courier-push-apple.com.akadns.net",
+	"push-apple.com.akadns.net",
+}
+
 type Config struct {
 	Version                string
 	HTTPListen             string
@@ -29,6 +45,7 @@ type Config struct {
 	StrictNetworkSetup     bool
 	PassthroughOnFailure   bool
 	PassthroughTTL         time.Duration
+	MITMBypassDomains      []string
 	MaxBodyBytes           int64
 	MaxDecompressedBytes   int64
 	FlowLimit              int
@@ -59,6 +76,7 @@ func Load() (Config, error) {
 		StrictNetworkSetup:     envBool("STRICT_NETWORK_SETUP", false),
 		PassthroughOnFailure:   envBool("PASSTHROUGH_ON_FAILURE", true),
 		PassthroughTTL:         envDuration("PASSTHROUGH_TTL", 30*time.Minute),
+		MITMBypassDomains:      loadMITMBypassDomains(),
 		MaxBodyBytes:           int64(envInt("MAX_BODY_BYTES", 2*1024*1024)),
 		MaxDecompressedBytes:   int64(envInt("MAX_DECOMPRESSED_BYTES", 8*1024*1024)),
 		FlowLimit:              envInt("FLOW_LIMIT", 5000),
@@ -238,6 +256,17 @@ func envDuration(key string, fallback time.Duration) time.Duration {
 		return fallback
 	}
 	return d
+}
+
+func loadMITMBypassDomains() []string {
+	raw, ok := os.LookupEnv("MITM_BYPASS_DOMAINS")
+	if !ok || strings.TrimSpace(raw) == "" {
+		return append([]string(nil), defaultMITMBypassDomains...)
+	}
+	if strings.EqualFold(strings.TrimSpace(raw), "none") {
+		return nil
+	}
+	return splitCSV(raw)
 }
 
 func splitCSV(value string) []string {

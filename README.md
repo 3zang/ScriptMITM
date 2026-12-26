@@ -354,6 +354,7 @@ Body 超过 `MAX_BODY_BYTES` 时会截断，并设置 `bodyTruncated`。脚本�
 | `DATAPLANE` | `auto` | 数据面后端：`auto`、`nftables` 或 `iptables`；CentOS 7 使用 `iptables` |
 | `STRICT_NETWORK_SETUP` | `false` | 网络初始化失败时是否拒绝启动 |
 | `PASSTHROUGH_ON_FAILURE` | `true` | 上游证书获取或 MITM 失败时透传 |
+| `MITM_BYPASS_DOMAINS` | 内置 Apple 系统服务列表 | 始终透传的域名，逗号分隔；留空使用内置 Apple 列表，`none` 禁用，`*` 全部透传 |
 | `REDACT_SENSITIVE_HEADERS` | `true` | 控制台展示前脱敏敏感头 |
 | `MAX_BODY_BYTES` | `2097152` | 单次捕获 Body 上限（字节） |
 | `MAX_DECOMPRESSED_BYTES` | `8388608` | 解压后 Body 上限（字节） |
@@ -364,6 +365,7 @@ Body 超过 `MAX_BODY_BYTES` 时会截断，并设置 `bodyTruncated`。脚本�
 ## 已知限制与排查
 
 - **证书固定（Certificate Pinning）App**：无法通过 MITM 解密；默认会回退为 TCP 透传，Flow 中会标记 passthrough。
+- **不接受畸形证书链的 App**：部分 App 使用独立 TLS 栈、系统已修复 CVE-2026-114015 或启用证书固定，会拒绝畸形叶证书链并显示“安全连接失败”。首次握手失败后会按客户端和域名缓存并自动透传；可用 `MITM_BYPASS_DOMAINS` 预先排除这些域名，设为 `*` 可完全关闭 MITM。
 - **QUIC / HTTP/3**：容器丢弃客户端 UDP 80/443，强制浏览器和 App 回退 TCP。若客户端强制 QUIC，则表现为连接失败。
 - **仅拦截 TCP 80/443**：其他端口按网关转发和 NAT 处理，不做 HTTP 解析。
 - **IPv6 绕过风险**：容器只丢弃实际进入 `eth0` 的 IPv6 流量。如果 iPhone 仍通过路由器 RA 获得 IPv6 默认路由，IPv6 请求会绕过 `192.168.0.200`。真机测试前应关闭 iPhone/路由器的 IPv6，或另外部署 IPv6 透明网关。

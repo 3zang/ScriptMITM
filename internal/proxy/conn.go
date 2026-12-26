@@ -63,121 +63,204 @@ func remoteIP(addr net.Addr) string {
 	return strings.Trim(host, "[]")
 }
 
-func readClientHello(conn net.Conn, limit int) ([]byte, string, error) {
-	if limit <= 0 {
-		limit = 64 * 1024
+const (
+	maxClientHelloBytes     = 64 * 1024
+	tlsRecordHandshakeLimit = 18432
+	extServerName           = 0x0000
+	extEncryptedClientHello = 0xfe0d
+)
+
+type helloInfo struct {
+	IsTLS      bool
+	ServerName string
+	HasECH     bool
+}
+
+// readClientHello reads TLS records until the ClientHello handshake message is
+// complete. consumed always contains every byte read from conn so the caller
+// can replay it to tls.Server or to a passthrough upstream, including on
+// malformed and non-TLS connections.
+func readClientHello(conn net.Conn, limit int) (consumed []byte, info helloInfo, err error) {
+	if limit <= 0 || limit > maxClientHelloBytes {
+		limit = maxClientHelloBytes
 	}
 	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
 	defer conn.SetReadDeadline(time.Time{})
 
-	var all []byte
 	var handshake []byte
 	helloLen := 0
 	for {
 		header := make([]byte, 5)
-		if _, err := io.ReadFull(conn, header); err != nil {
-			return nil, "", err
+		n, readErr := io.ReadFull(conn, header)
+		if n > 0 {
+			consumed = append(consumed, header[:n]...)
 		}
-		if header[0] != 0x16 {
-			return nil, "", fmt.Errorf("expected TLS handshake record, got type 0x%02x", header[0])
+		if readErr != nil {
+			return consumed, info, readErr
+		}
+		if header[0] != 0x16 || header[1] != 0x03 || header[2] > 0x04 {
+			return consumed, helloInfo{}, nil
 		}
 		recordLen := int(binary.BigEndian.Uint16(header[3:5]))
-		if recordLen <= 0 || recordLen > 18432 {
-			return nil, "", fmt.Errorf("invalid TLS record length %d", recordLen)
+		if recordLen <= 0 || recordLen > tlsRecordHandshakeLimit {
+			return consumed, helloInfo{IsTLS: true}, fmt.Errorf("invalid TLS record length %d", recordLen)
 		}
-		if len(all)+5+recordLen > limit {
-			return nil, "", errors.New("ClientHello exceeds size limit")
+		if len(consumed)+recordLen > limit {
+			return consumed, helloInfo{IsTLS: true}, errors.New("ClientHello exceeds size limit")
 		}
 		payload := make([]byte, recordLen)
-		if _, err := io.ReadFull(conn, payload); err != nil {
-			return nil, "", err
+		n, readErr = io.ReadFull(conn, payload)
+		if n > 0 {
+			consumed = append(consumed, payload[:n]...)
 		}
-		all = append(all, header...)
-		all = append(all, payload...)
+		if readErr != nil {
+			return consumed, helloInfo{IsTLS: true}, readErr
+		}
 		handshake = append(handshake, payload...)
-		if len(handshake) >= 4 {
-			if handshake[0] != 1 {
-				return nil, "", fmt.Errorf("expected ClientHello, got handshake type %d", handshake[0])
-			}
-			helloLen = int(handshake[1])<<16 | int(handshake[2])<<8 | int(handshake[3])
-			if helloLen < 38 || helloLen > 64*1024 {
-				return nil, "", fmt.Errorf("invalid ClientHello length %d", helloLen)
-			}
-			if len(handshake) >= 4+helloLen {
-				break
-			}
+		if len(handshake) < 4 {
+			continue
 		}
+		if handshake[0] != 1 {
+			return consumed, helloInfo{IsTLS: true}, fmt.Errorf("expected ClientHello, got handshake type %d", handshake[0])
+		}
+		helloLen = int(handshake[1])<<16 | int(handshake[2])<<8 | int(handshake[3])
+		if helloLen <= 0 || helloLen > maxClientHelloBytes {
+			return consumed, helloInfo{IsTLS: true}, fmt.Errorf("invalid ClientHello length %d", helloLen)
+		}
+		if len(handshake) < 4+helloLen {
+			continue
+		}
+		info, err = parseClientHello(handshake[4 : 4+helloLen])
+		info.IsTLS = true
+		return consumed, info, err
 	}
-	sni, err := parseServerName(handshake[4 : 4+helloLen])
-	if err != nil {
-		return nil, "", err
-	}
-	return all, sni, nil
 }
 
-func parseServerName(hello []byte) (string, error) {
-	if len(hello) < 38 {
-		return "", errors.New("ClientHello is too short")
+func parseClientHello(body []byte) (helloInfo, error) {
+	var info helloInfo
+	if len(body) < 35 {
+		return info, errors.New("ClientHello is too short")
 	}
-	pos := 4 + 2 + 32
-	if pos >= len(hello) {
-		return "", errors.New("ClientHello missing session id")
+	pos := 34 // legacy_version (2) + random (32)
+	sessionLen := int(body[pos])
+	pos++
+	if pos+sessionLen+2 > len(body) {
+		return info, errors.New("ClientHello truncated in session id")
 	}
-	sessionLen := int(hello[pos])
-	pos += 1 + sessionLen
-	if pos+2 > len(hello) {
-		return "", errors.New("ClientHello missing cipher suites")
+	pos += sessionLen
+	cipherLen := int(binary.BigEndian.Uint16(body[pos : pos+2]))
+	pos += 2
+	if cipherLen == 0 || cipherLen%2 != 0 || pos+cipherLen+1 > len(body) {
+		return info, errors.New("invalid cipher suites in ClientHello")
 	}
-	cipherLen := int(binary.BigEndian.Uint16(hello[pos : pos+2]))
-	pos += 2 + cipherLen
-	if pos >= len(hello) {
-		return "", errors.New("ClientHello missing compression methods")
+	pos += cipherLen
+	compLen := int(body[pos])
+	pos++
+	if compLen == 0 || pos+compLen > len(body) {
+		return info, errors.New("invalid compression methods in ClientHello")
 	}
-	compLen := int(hello[pos])
-	pos += 1 + compLen
-	if pos+2 > len(hello) {
-		return "", nil
+	pos += compLen
+	if pos == len(body) {
+		return info, nil
 	}
-	extLen := int(binary.BigEndian.Uint16(hello[pos : pos+2]))
+	if pos+2 > len(body) {
+		return info, errors.New("ClientHello truncated in extensions length")
+	}
+	extLen := int(binary.BigEndian.Uint16(body[pos : pos+2]))
 	pos += 2
 	end := pos + extLen
-	if end > len(hello) {
-		return "", errors.New("ClientHello extensions are truncated")
+	if end > len(body) {
+		return info, errors.New("ClientHello extensions are truncated")
 	}
-	for pos+4 <= end {
-		extType := binary.BigEndian.Uint16(hello[pos : pos+2])
-		extSize := int(binary.BigEndian.Uint16(hello[pos+2 : pos+4]))
+	for pos < end {
+		if pos+4 > end {
+			return info, errors.New("ClientHello extension header is truncated")
+		}
+		extType := binary.BigEndian.Uint16(body[pos : pos+2])
+		extSize := int(binary.BigEndian.Uint16(body[pos+2 : pos+4]))
 		pos += 4
 		if pos+extSize > end {
-			return "", errors.New("ClientHello extension is truncated")
+			return info, errors.New("ClientHello extension is truncated")
 		}
-		if extType == 0 {
-			data := hello[pos : pos+extSize]
+		data := body[pos : pos+extSize]
+		pos += extSize
+		switch extType {
+		case extServerName:
 			if len(data) < 2 {
-				return "", nil
+				return info, errors.New("truncated server_name extension")
 			}
 			listLen := int(binary.BigEndian.Uint16(data[:2]))
-			if listLen+2 > len(data) {
-				return "", nil
+			if listLen != len(data)-2 {
+				return info, errors.New("invalid server_name list length")
 			}
 			cursor := 2
-			for cursor+3 <= 2+listLen {
+			for cursor < len(data) {
+				if cursor+3 > len(data) {
+					return info, errors.New("truncated server_name entry")
+				}
 				nameType := data[cursor]
 				nameLen := int(binary.BigEndian.Uint16(data[cursor+1 : cursor+3]))
 				cursor += 3
 				if cursor+nameLen > len(data) {
-					return "", nil
+					return info, errors.New("truncated server_name entry")
 				}
-				if nameType == 0 {
-					return strings.TrimSuffix(strings.ToLower(string(data[cursor:cursor+nameLen])), "."), nil
+				if nameType == 0 && info.ServerName == "" {
+					info.ServerName = string(data[cursor : cursor+nameLen])
 				}
 				cursor += nameLen
 			}
-			return "", nil
+		case extEncryptedClientHello:
+			info.HasECH = true
 		}
-		pos += extSize
 	}
-	return "", nil
+	return info, nil
+}
+
+func normalizeSNI(raw string) string {
+	host := strings.ToLower(strings.TrimSpace(raw))
+	host = strings.TrimSuffix(host, ".")
+	if host == "" || len(host) > 253 {
+		return ""
+	}
+	if strings.HasPrefix(host, ".") || strings.Contains(host, "..") || net.ParseIP(host) != nil {
+		return ""
+	}
+	for _, r := range host {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '.', r == '-', r == '_':
+		default:
+			return ""
+		}
+	}
+	return host
+}
+
+func domainAllowed(host string, patterns []string) bool {
+	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if host == "" {
+		return false
+	}
+	for _, pattern := range patterns {
+		if hostMatchesPattern(host, pattern) {
+			return true
+		}
+	}
+	return false
+}
+
+func hostMatchesPattern(host, pattern string) bool {
+	pattern = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(pattern), "."))
+	if pattern == "" {
+		return false
+	}
+	if pattern == "*" {
+		return true
+	}
+	if strings.HasPrefix(pattern, "*.") || strings.HasPrefix(pattern, ".") {
+		base := strings.TrimPrefix(strings.TrimPrefix(pattern, "*"), ".")
+		return base != "" && len(host) > len(base)+1 && strings.HasSuffix(host, "."+base)
+	}
+	return host == pattern || strings.HasSuffix(host, "."+pattern)
 }
 
 func connectionMetaForHTTP(ctx context.Context, conn net.Conn, listenPort int, containerIP string) context.Context {
@@ -273,6 +356,62 @@ func (c *passthroughCache) Get(clientIP, host string) (int, certchain.OriginInfo
 func (c *passthroughCache) Has(clientIP, host string) bool {
 	_, _, ok := c.Get(clientIP, host)
 	return ok
+}
+
+type rejectionCache struct {
+	mu    sync.Mutex
+	ttl   time.Duration
+	items map[string]time.Time
+}
+
+func newRejectionCache(ttl time.Duration) *rejectionCache {
+	if ttl <= 0 {
+		ttl = 5 * time.Minute
+	}
+	return &rejectionCache{ttl: ttl, items: make(map[string]time.Time)}
+}
+
+func (c *rejectionCache) key(clientIP, host string) string {
+	return strings.ToLower(strings.TrimSpace(clientIP)) + "|" + strings.ToLower(strings.TrimSpace(host))
+}
+
+func (c *rejectionCache) Add(clientIP, host string) {
+	if c == nil || host == "" {
+		return
+	}
+	now := time.Now()
+	c.mu.Lock()
+	if len(c.items) >= 1024 {
+		for key, expires := range c.items {
+			if now.After(expires) {
+				delete(c.items, key)
+			}
+		}
+		if len(c.items) >= 1024 {
+			c.items = make(map[string]time.Time)
+		}
+	}
+	c.items[c.key(clientIP, host)] = now.Add(c.ttl)
+	c.mu.Unlock()
+}
+
+func (c *rejectionCache) Has(clientIP, host string) bool {
+	if c == nil || host == "" {
+		return false
+	}
+	now := time.Now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	key := c.key(clientIP, host)
+	expires, ok := c.items[key]
+	if !ok {
+		return false
+	}
+	if now.After(expires) {
+		delete(c.items, key)
+		return false
+	}
+	return true
 }
 
 func relayBidirectional(a, b net.Conn) {
