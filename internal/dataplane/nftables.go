@@ -1,8 +1,10 @@
 package dataplane
 
 import (
+	"bytes"
 	"fmt"
 	"net"
+	"os/exec"
 	"regexp"
 	"strings"
 
@@ -56,4 +58,38 @@ func BuildNFTConfig(cfg config.Config) (string, error) {
 	fmt.Fprintf(&b, "  }\n")
 	fmt.Fprintf(&b, "}\n")
 	return b.String(), nil
+}
+
+func setupNFTables(cfg config.Config) error {
+	script, err := BuildNFTConfig(cfg)
+	if err != nil {
+		return err
+	}
+	if _, err := exec.LookPath("nft"); err != nil {
+		return fmt.Errorf("nft executable not found: %w", err)
+	}
+	if exec.Command("nft", "list", "table", "inet", tableName).Run() == nil {
+		_ = exec.Command("nft", "delete", "table", "inet", tableName).Run()
+	}
+	cmd := exec.Command("nft", "-f", "-")
+	cmd.Stdin = strings.NewReader(script)
+	var output bytes.Buffer
+	cmd.Stdout = &output
+	cmd.Stderr = &output
+	if err := cmd.Run(); err != nil {
+		_ = exec.Command("nft", "delete", "table", "inet", tableName).Run()
+		detail := strings.TrimSpace(output.String())
+		if strings.Contains(detail, "chain prerouting_nat") && strings.Contains(detail, "No such file or directory") {
+			detail += "\nhint: load nftables NAT modules on the Docker host (sudo modprobe nf_tables nf_nat nft_chain_nat nft_nat nf_conntrack); on CentOS 7 kernel 3.10 use DATAPLANE=iptables"
+		}
+		return fmt.Errorf("apply nftables rules: %w: %s", err, detail)
+	}
+	return nil
+}
+
+func teardownNFTables() {
+	if _, err := exec.LookPath("nft"); err != nil {
+		return
+	}
+	_ = exec.Command("nft", "delete", "table", "inet", tableName).Run()
 }

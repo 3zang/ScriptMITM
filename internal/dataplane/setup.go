@@ -1,18 +1,26 @@
 package dataplane
 
 import (
-	"bytes"
 	"fmt"
 	"log"
 	"os"
-	"os/exec"
+	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/scriptmitm/scriptmitm/internal/config"
 )
 
 const tableName = "scriptmitm"
 
+var (
+	activeMu        sync.Mutex
+	activeDataplane string
+)
+
+// Setup configures the transparent gateway inside the container network
+// namespace. The iptables backend is selected explicitly on CentOS 7 because
+// its 3.10 kernel does not provide nftables NAT support.
 func Setup(cfg config.Config) error {
 	if !cfg.EnableNftables {
 		return nil
@@ -36,36 +44,108 @@ func Setup(cfg config.Config) error {
 		}
 	}
 
-	script, err := BuildNFTConfig(cfg)
-	if err != nil {
-		return err
+	plane := strings.ToLower(strings.TrimSpace(cfg.Dataplane))
+	if plane == "" {
+		plane = "auto"
 	}
-	if _, err := exec.LookPath("nft"); err != nil {
-		return fmt.Errorf("nft executable not found: %w", err)
-	}
-	if exec.Command("nft", "list", "table", "inet", tableName).Run() == nil {
-		_ = exec.Command("nft", "delete", "table", "inet", tableName).Run()
-	}
-	cmd := exec.Command("nft", "-f", "-")
-	cmd.Stdin = strings.NewReader(script)
-	var stderr bytes.Buffer
-	cmd.Stdout = &stderr
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		detail := strings.TrimSpace(stderr.String())
-		if strings.Contains(detail, "chain prerouting_nat") && strings.Contains(detail, "No such file or directory") {
-			detail += "\nhint: load nftables NAT modules on the Docker host: sudo modprobe nf_tables nf_nat nft_chain_nat nft_nat nf_conntrack"
+
+	switch plane {
+	case "nftables", "iptables":
+		if err := setupDataplane(plane, cfg); err != nil {
+			return err
 		}
-		return fmt.Errorf("apply nftables rules: %w: %s", err, detail)
+		setActiveDataplane(plane)
+		log.Printf("transparent gateway dataplane: %s", dataplaneLabel(plane))
+		return nil
+	case "auto":
+		order := []string{"nftables", "iptables"}
+		if kernelPrefersIPTables() {
+			order = []string{"iptables", "nftables"}
+		}
+		failures := make([]string, 0, len(order))
+		for i, candidate := range order {
+			if err := setupDataplane(candidate, cfg); err == nil {
+				setActiveDataplane(candidate)
+				log.Printf("transparent gateway dataplane: %s", dataplaneLabel(candidate))
+				return nil
+			} else {
+				failures = append(failures, fmt.Sprintf("%s: %v", candidate, err))
+				if i < len(order)-1 {
+					log.Printf("warning: %s dataplane unavailable, trying fallback: %v", candidate, err)
+				}
+			}
+		}
+		return fmt.Errorf("no transparent dataplane available: %s", strings.Join(failures, "; "))
+	default:
+		return fmt.Errorf("unsupported DATAPLANE %q (use auto, nftables, or iptables)", plane)
 	}
-	return nil
+}
+
+func setupDataplane(plane string, cfg config.Config) error {
+	switch plane {
+	case "nftables":
+		return setupNFTables(cfg)
+	case "iptables":
+		return setupIPTables(cfg)
+	default:
+		return fmt.Errorf("unsupported dataplane %q", plane)
+	}
+}
+
+func dataplaneLabel(plane string) string {
+	if plane == "iptables" {
+		return "iptables (legacy)"
+	}
+	return plane
+}
+
+// kernelPrefersIPTables avoids a doomed nftables attempt on CentOS 7, whose
+// 3.10 kernel predates nf_tables NAT support (added in Linux 3.18).
+func kernelPrefersIPTables() bool {
+	data, err := os.ReadFile("/proc/sys/kernel/osrelease")
+	if err != nil {
+		return false
+	}
+	parts := strings.SplitN(strings.TrimSpace(string(data)), ".", 3)
+	if len(parts) < 2 {
+		return false
+	}
+	major, err := strconv.Atoi(parts[0])
+	if err != nil {
+		return false
+	}
+	minorText := parts[1]
+	for i, r := range minorText {
+		if r < '0' || r > '9' {
+			minorText = minorText[:i]
+			break
+		}
+	}
+	minor, err := strconv.Atoi(minorText)
+	if err != nil {
+		return false
+	}
+	return major < 3 || (major == 3 && minor < 18)
 }
 
 func Teardown() {
-	if _, err := exec.LookPath("nft"); err != nil {
-		return
+	activeMu.Lock()
+	plane := activeDataplane
+	activeDataplane = ""
+	activeMu.Unlock()
+
+	switch plane {
+	case "nftables":
+		teardownNFTables()
+	case "iptables":
+		teardownIPTables()
 	}
-	_ = exec.Command("nft", "delete", "table", "inet", tableName).Run()
+}
+
+func setActiveDataplane(plane string) {
+	activeMu.Lock()
+	activeDataplane = plane
+	activeMu.Unlock()
 }
 
 // ensureSysctl accepts a read-only /proc/sys when Docker already applied the

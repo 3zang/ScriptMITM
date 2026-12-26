@@ -11,7 +11,7 @@ iPhone / 局域网设备
         │  默认网关改为 192.168.0.200，不配置 HTTP 代理
         ▼
 Docker macvlan 容器（192.168.0.200，容器内 eth0）
-        │  nftables PREROUTING：TCP 80/443 redirect，UDP 80/443 drop（强制 QUIC 回退 TCP）
+        │  nftables / iptables PREROUTING：TCP 80/443 redirect，UDP 80/443 drop（强制 QUIC 回退 TCP）
         ▼
 透明代理 15080 / 15443
         │  SO_ORIGINAL_DST + ClientHello SNI
@@ -42,7 +42,7 @@ JavaScript 请求规则 → 正常 TLS 访问上游 → JavaScript 响应规则 
 cmd/scriptmitmd/            程序入口
 internal/certchain/         畸形叶证书与真实上游证书链
 internal/config/            环境变量配置
-internal/dataplane/         nftables、透明重定向目标地址
+internal/dataplane/         nftables / iptables、透明重定向目标地址
 internal/proxy/             HTTP/HTTPS 透明代理
 internal/rules/             Goja JavaScript 规则引擎
 internal/flow/              Flow 存储和 WebSocket 事件
@@ -62,6 +62,7 @@ scripts/run-local.sh        启动 Compose 服务
 - 路由器/AP 不要开启客户端隔离（Client Isolation / AP Isolation）。
 - 宿主机上的 macvlan 父网卡必须是 `eno1`；**容器内部接口是 `eth0`，不要把 `LAN_IFACE` 改成 `eno1`**。
 - 如果宿主机也需要访问 `http://192.168.0.200:8080`，需要开启 host shim，脚本默认使用 `192.168.0.201/32`，该地址不能被其他设备占用。
+- CentOS 7 使用内核 3.10，不支持现代 nftables NAT，必须使用 `iptables` 数据面。
 
 ## 快速部署
 
@@ -83,6 +84,12 @@ SESSION_SECRET=换成一个足够长的随机字符串
 
 也可以留空，首次启动会在 `data/admin-password` 和 `data/session-secret` 自动生成。`data/` 内含私钥和管理员密码，禁止提交或公开。
 
+CentOS 7 部署时，把数据面明确设为 iptables，避免启动时尝试不可用的 nftables：
+
+```dotenv
+DATAPLANE=iptables
+```
+
 ### 2. 创建 macvlan 网络
 
 ```bash
@@ -97,7 +104,8 @@ sudo ./scripts/setup-macvlan.sh
   - subnet `192.168.0.0/24`
   - gateway `192.168.0.1`
   - parent `eno1`
-  - 预留 `192.168.0.201` 给宿主机 shim。
+  - 预留 `192.168.0.201` 给宿主机 shim；
+- 根据 `DATAPLANE` 和宿主机内核加载对应 NAT 内核模块。
 
 如果要从 Docker 宿主机本机访问容器 Web 控制台：
 
@@ -107,20 +115,61 @@ sudo ENABLE_HOST_SHIM=1 ./scripts/setup-macvlan.sh
 
 然后访问 `http://192.168.0.200:8080`。其他局域网设备不需要 shim。
 
-### 3. 启动容器
+### CentOS 7 说明
+
+CentOS 7 的内核版本通常是 `3.10.x`，没有现代 `nf_tables` NAT 支持。部署时请确保：
+
+1. `.env` 中设置 `DATAPLANE=iptables`；
+2. 宿主机已加载 legacy iptables 模块：
 
 ```bash
-./scripts/run-local.sh
+sudo modprobe ip_tables iptable_filter iptable_nat iptable_raw nf_conntrack nf_conntrack_ipv4 nf_nat xt_REDIRECT
 ```
 
-查看日志和 nftables：
+3. 执行 `sudo ./scripts/setup-macvlan.sh` 时脚本会读取 `.env` 中的 `DATAPLANE` 并加载对应模块；
+4. 启动后日志应出现 `transparent gateway dataplane: iptables (legacy)`；
+5. 如果路由器开启了 IPv6/RA，iPhone 会优先走 IPv6 并绕过 IPv4 网关，请在路由器关闭 LAN IPv6，或在 iPhone 侧禁用 IPv6。
+
+修改 `.env` 后必须重新创建容器才能生效，不要只执行 `docker restart`：
+
+```bash
+docker compose up -d --no-build --force-recreate
+```
+
+CentOS 7 上如果只有旧版 Compose，可以把下文命令中的 `docker compose` 换成 `docker-compose`。
+
+### 3. 启动容器
+
+CentOS 7 推荐直接拉取已发布镜像，不要求在宿主机编译：
+
+```bash
+docker compose pull
+docker compose up -d --no-build
+```
+
+旧版 Compose 使用：
+
+```bash
+docker-compose pull
+docker-compose up -d --no-build
+```
+
+需要在本机重新构建时再执行 `./scripts/run-local.sh`。
+
+查看日志和数据面规则：
 
 ```bash
 docker logs -f scriptmitm
+
+# nftables 后端
 docker exec scriptmitm nft list table inet scriptmitm
+
+# iptables 后端（CentOS 7）
+docker exec scriptmitm iptables-legacy -t nat -L SCRIPTMITM_PRE -n -v
+docker exec scriptmitm iptables-legacy -t nat -L SCRIPTMITM_POST -n -v
 ```
 
-如果日志出现 `transparent gateway setup incomplete`，说明 nftables 或 sysctl 没有生效，先不要继续使用，按日志排查容器权限。确认正常后可在 `.env` 设置 `STRICT_NETWORK_SETUP=true`，让启动失败时直接退出。
+日志中应出现 `transparent gateway dataplane: nftables` 或 `transparent gateway dataplane: iptables (legacy)`。如果出现 `transparent gateway setup incomplete`，说明数据面或 sysctl 没有生效，先不要继续使用，按日志排查容器权限和宿主机内核模块。确认正常后可在 `.env` 设置 `STRICT_NETWORK_SETUP=true`，让启动失败时直接退出。
 
 默认账号 `admin`。如果 `.env` 没有设置 `ADMIN_PASSWORD`：
 
@@ -142,7 +191,7 @@ HTTP 代理：关闭
 DNS：192.168.0.1（或保留原来的 DNS）
 ```
 
-iPhone 的 DNS 请求会经过网关转发到 `192.168.0.1`；不需要安装证书，也不需要配置代理。
+iPhone 保留路由器 DNS（`192.168.0.1`）时会直接访问路由器，不经过透明代理；需要代理 DNS 时把 DNS 改为外部地址，或后续单独增加 DNS 拦截。不需要安装证书，也不需要配置代理。
 
 ### 5. 构建和推送镜像
 
@@ -177,7 +226,7 @@ ghcr.io/3zang/scriptmitm:latest
 推送后，在目标机器 `.env` 中设置：
 
 ```dotenv
-IMAGE=ghcr.io/<owner>/scriptmitm:latest
+IMAGE=ghcr.io/3zang/scriptmitm:latest
 ```
 
 然后：
@@ -284,7 +333,8 @@ Body 超过 `MAX_BODY_BYTES` 时会截断，并设置 `bodyTruncated`。脚本�
 | `ADMIN_PASSWORD` | 自动生成 | 控制台密码；留空时读取 `data/admin-password` |
 | `SESSION_SECRET` | 自动生成 | 会话签名密钥 |
 | `COOKIE_SECURE` | `false` | 控制台启用 HTTPS 反向代理后设为 `true` |
-| `ENABLE_NFTABLES` | `true` | 启动时应用容器内 nftables 规则 |
+| `ENABLE_NFTABLES` | `true` | 兼容旧配置；为 `true` 时启用透明网关数据面，实际后端由 `DATAPLANE` 决定 |
+| `DATAPLANE` | `auto` | 数据面后端：`auto`、`nftables` 或 `iptables`；CentOS 7 使用 `iptables` |
 | `STRICT_NETWORK_SETUP` | `false` | 网络初始化失败时是否拒绝启动 |
 | `PASSTHROUGH_ON_FAILURE` | `true` | 上游证书获取或 MITM 失败时透传 |
 | `REDACT_SENSITIVE_HEADERS` | `true` | 控制台展示前脱敏敏感头 |
@@ -305,12 +355,18 @@ Body 超过 `MAX_BODY_BYTES` 时会截断，并设置 `bodyTruncated`。脚本�
   sudo modprobe nf_tables nf_nat nft_chain_nat nft_nat nf_conntrack
   docker restart scriptmitm
   ```
-  如果模块不存在，请在 Debian/Ubuntu 宿主机安装对应内核的 `linux-modules-extra-$(uname -r)` 后重试。
+  如果模块不存在，请在 Debian/Ubuntu 宿主机安装对应内核的 `linux-modules-extra-$(uname -r)` 后重试。CentOS 7 内核 3.10 不支持现代 nftables NAT，不要修 nftables，直接在 `.env` 设置 `DATAPLANE=iptables`。
+- **iptables 后端初始化失败**：确认 CentOS 7 宿主机内核模块已加载：
+  ```bash
+  sudo modprobe ip_tables iptable_filter iptable_nat iptable_raw nf_conntrack nf_conntrack_ipv4 nf_nat xt_REDIRECT
+  docker restart scriptmitm
+  ```
+  容器内只使用 `iptables-legacy` / `ip6tables-legacy`，不会误用 `iptables-nft`。
 - **`/proc/sys/...: read-only file system` 警告**：Docker 会以只读方式挂载 `/proc/sys`。Compose 已通过 `sysctls` 设置所需值；新镜像会先读取当前值，值正确时不再尝试写入。可用以下命令确认：
   ```bash
   docker exec scriptmitm cat /proc/sys/net/ipv4/ip_forward
   ```
-- **iPhone 无法上网**：确认 `eno1` 存在且为有线网卡、路由器未开启客户端隔离、`192.168.0.200` 未与其他设备冲突、容器日志无 nftables 警告。
+- **iPhone 无法上网**：确认 `eno1` 存在且为有线网卡、路由器未开启客户端隔离、`192.168.0.200` 未与其他设备冲突、容器日志无 dataplane 警告。
 - **宿主机打不开控制台**：macvlan 子接口默认不能直接和父网卡通信，使用 `sudo ENABLE_HOST_SHIM=1 ./scripts/setup-macvlan.sh`，并确保 `192.168.0.201` 未被占用。
 - **重启后 macvlan 设置丢失**：重新执行 `sudo ./scripts/setup-macvlan.sh`；Docker 网络本身通常会持久化。
 - **控制台只支持明文 HTTP**：不要在公网开放 8080；跨网访问请放在受控 VPN 或 HTTPS 反向代理后。

@@ -52,14 +52,12 @@ func run() error {
 	}
 	ruleEngine := rules.NewEngine(ruleStore, cfg.RuleTimeoutDefault, cfg.RuleTimeoutMax)
 
+	defer dataplane.Teardown()
 	if err := dataplane.Setup(cfg); err != nil {
 		if cfg.StrictNetworkSetup {
 			return fmt.Errorf("network setup: %w", err)
 		}
 		log.Printf("warning: transparent gateway setup incomplete: %v", err)
-	}
-	if cfg.EnableNftables {
-		defer dataplane.Teardown()
 	}
 
 	proxyServer, err := proxy.New(cfg, certProvider, flowStore, hub, ruleEngine)

@@ -9,7 +9,7 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/scriptmitmd ./cmd/
 
 FROM debian:bookworm-slim
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates iproute2 nftables \
+    && apt-get install -y --no-install-recommends ca-certificates iproute2 iptables nftables \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /out/scriptmitmd /usr/local/bin/scriptmitmd
 RUN mkdir -p /data && chmod 700 /data

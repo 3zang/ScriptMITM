@@ -25,6 +25,7 @@ type Config struct {
 	GatewayIP              string
 	InterceptClients       []string
 	EnableNftables         bool
+	Dataplane              string
 	StrictNetworkSetup     bool
 	PassthroughOnFailure   bool
 	PassthroughTTL         time.Duration
@@ -54,6 +55,7 @@ func Load() (Config, error) {
 		LANSubnet:              env("LAN_SUBNET", "192.168.0.0/24"),
 		GatewayIP:              env("LAN_GATEWAY", "192.168.0.1"),
 		EnableNftables:         envBool("ENABLE_NFTABLES", true),
+		Dataplane:              strings.ToLower(strings.TrimSpace(env("DATAPLANE", "auto"))),
 		StrictNetworkSetup:     envBool("STRICT_NETWORK_SETUP", false),
 		PassthroughOnFailure:   envBool("PASSTHROUGH_ON_FAILURE", true),
 		PassthroughTTL:         envDuration("PASSTHROUGH_TTL", 30*time.Minute),
@@ -72,6 +74,9 @@ func Load() (Config, error) {
 		LogLevel:               strings.ToLower(env("LOG_LEVEL", "info")),
 	}
 
+	if c.Dataplane == "" {
+		c.Dataplane = "auto"
+	}
 	if c.MaxBodyBytes <= 0 {
 		return c, fmt.Errorf("MAX_BODY_BYTES must be positive")
 	}
@@ -110,6 +115,11 @@ func Load() (Config, error) {
 	}
 	if strings.TrimSpace(c.LANIface) == "" {
 		return c, fmt.Errorf("LAN_IFACE must not be empty")
+	}
+	switch c.Dataplane {
+	case "auto", "nftables", "iptables":
+	default:
+		return c, fmt.Errorf("DATAPLANE must be auto, nftables, or iptables; got %q", c.Dataplane)
 	}
 
 	if err := os.MkdirAll(c.DataDir, 0o700); err != nil {
