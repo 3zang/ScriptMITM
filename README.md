@@ -33,10 +33,13 @@ JavaScript 请求规则 → 正常 TLS 访问上游 → JavaScript 响应规则 
 - 自动识别透明重定向前的目标地址和 HTTPS SNI。
 - 当 HTTPS 连接使用裸 IP（没有域名 SNI）时，保留真实 IP，并从上游证书 CN/SAN 推断、标注域名；控制台顶栏“推断域名”开关可关闭该展示（持久化到 `data/settings.json`），关闭后显示真实 Host/IP，原始证书 CN/SAN 仍可在 Flow 详情查看。
 - 默认使用持久化 Root CA 按 SNI 动态签发普通叶证书，解决严格 TLS 客户端拒绝畸形叶证书链导致的“安全连接失败”；上游证书始终按系统 CA 正常校验。保留 `CERT_MODE=malformed` 作为兼容模式。
-- Web 控制台查看所有 Flow、TLS 信息、规则命中、脚本日志、请求/响应头和 Body。
+- Web 控制台查看所有 Flow、TLS 信息、规则命中、脚本日志、请求/响应头和 Body，并支持按源 IP 聚合客户端设备。
+- 网络请求列表支持按域名合并收纳，分组可展开/收起，也可通过“域名分组”开关恢复平铺列表。
+- JavaScript 规则工作区支持规则文件夹、脚本代码高亮、自动补全、规则测试和运行日志分栏。
 - 支持按域名、正则、方法、路径和客户端 CIDR 匹配的 JavaScript 规则。
 - 支持请求/响应头与 Body 修改、JSON 改写、直接伪造响应、阻止后续规则。
-- 默认脱敏 `authorization`、`cookie`、`set-cookie`、`proxy-authorization`。
+- 支持自动、白天、夜间三种控制台主题；推断域名开关持久化到 `data/settings.json`。
+- 默认脱敏 `authorization`、`cookie`、`set-cookie`、`proxy-authorization`；可在受控环境中关闭脱敏以显示原始值。
 - 上游证书获取或 MITM 失败时默认透传，不破坏原有连接。
 
 ## 目录
@@ -276,9 +279,91 @@ docker compose up -d
 
 macvlan 网络必须先通过 `sudo ./scripts/setup-macvlan.sh` 创建。
 
+## Web 控制台
+
+启动容器后访问 `http://192.168.0.200:8080`。控制台默认使用明文 HTTP，适合受控局域网；不要把 8080 暴露到公网，跨网访问请放在受控 VPN 或 HTTPS 反向代理后。登录后左侧导航包含“概览”“网络请求”“设备”和可展开的“JS 规则”。
+
+### 顶部工具栏
+
+- **推断域名**：控制裸 IP 请求是否使用上游证书 CN/SAN 推断出的域名展示；设置由服务端保存到 `data/settings.json`，默认开启。
+- **主题**：支持 `自动`、`白天`、`夜间`，登录页和登录后的顶栏都可切换。
+- **实时连接**：显示控制台 WebSocket 连接状态，断开后会自动重连。
+- **刷新**：重新加载当前页面的数据和状态。
+
+### 概览
+
+概览页展示当前网关和运行情况：
+
+- 统计卡片：捕获请求数、活跃设备数、已保存的 JS 规则数、当前 WebSocket 控制台连接数。
+- 网关信息：容器 IP、容器网卡、局域网段、上游网关、拦截客户端网段、HTTP/HTTPS 透明监听端口。
+- 运行状态：运行时间、上游证书强制校验状态、失败透传开关、严格网络初始化开关、Body 大小限制、控制台账号和 Web 监听地址。
+- **HTTPS 解密证书**：显示当前证书模式。`rootca` 模式显示 CA 名称、SHA-256 指纹、生效/到期时间，并提供“下载 iPhone 描述文件”和“下载 Root CA 证书”；`malformed` 模式显示畸形叶证书链提示。
+- **最近请求**：显示最近 12 条 Flow 的平铺列表，可点击行打开详情，也可点击“查看全部”进入“网络请求”页。
+
+### 网络请求
+
+“网络请求”页用于查看经过透明网关的全部 Flow。
+
+- 筛选条件：全文搜索、主机包含、客户端 IP、HTTP 方法和状态码范围（`2xx`、`3xx`、`4xx`、`5xx`）。
+- 操作：筛选、重置、清空记录；列表支持上一页/下一页分页。
+- 表格列：时间、设备、方法、主机/路径、状态码、耗时、规则命中、标记。
+- 标记会显示“伪造”“透传”“错误”“规则 N”等状态。
+- 页面通过 WebSocket 接收实时 Flow 事件；点击任意请求行打开右侧详情抽屉。
+
+请求详情抽屉包含四个页签：
+
+| 页签 | 内容 |
+| --- | --- |
+| 概览 | Flow ID、时间、客户端 IP/端口、请求 URL、协议、状态码、耗时、拦截/透传结果、Host/SNI、证书推断域名、上游证书 CN/SAN、错误 |
+| 请求 | 请求头和请求体；可显示解码后的 Body，并支持复制 |
+| 响应 | 响应头和响应体；可显示解码后的 Body，并支持复制 |
+| TLS 与规则 | TLS 版本、密码套件、ALPN、上游证书数量、CN/SAN、上游校验状态，以及每个命中规则的阶段、动作、耗时、错误和 `ctx.log` 输出 |
+
+### 请求列表域名分组
+
+“网络请求”页的请求列表支持按域名合并收纳，适合把同一站点的多条请求折叠查看。
+
+- 开启顶栏“推断域名”且请求的 `host` 是裸 IP 时，优先使用上游证书 CN/SAN 推断出的域名作为分组域名；关闭“推断域名”或无法推断时，使用真实 Host。
+- 没有域名 SNI 的裸 IP 请求仍保留真实 IP；Flow 详情中的 Host/SNI、上游证书 CN/SAN 不会丢失。
+- 同一域名（大小写不敏感）的请求合并为一个可展开/收起的分组行；分组只聚合**当前筛选结果当前页**的请求，默认全部收起。
+- 分组头显示展开/收起箭头、域名、当前页该域名请求数、“证书推断”标记、错误/规则命中/透传数量徽章、最近请求时间，以及单个客户端 IP 或设备数量。
+- 展开后，子请求行主要显示路径；如果该请求的域名来自证书推断，仍会附带原始 Host/IP 提示。点击子请求行仍可打开 Flow 详情抽屉。
+- 点击分组头可用鼠标展开/收起，也支持键盘 `Enter` 和 `Space`。
+- 列表右上角提供“全部展开”“全部收起”和“域名分组”开关。关闭“域名分组”后恢复平铺请求列表，“全部展开/全部收起”按钮禁用。
+- “域名分组”开关状态保存在浏览器 `localStorage`，key 为 `scriptmitm.flowGrouping`（`1` 开启、`0` 关闭）。
+- 分组只作用于“网络请求”完整列表；概览页“最近请求”保持原来的平铺显示。筛选、分页、清空记录、实时刷新和详情抽屉不受影响。
+
+### 客户端设备
+
+“设备”页根据源 IP 聚合当前内存中的 Flow（默认最多保留 `FLOW_LIMIT=5000` 条），展示：
+
+- 客户端 IP；
+- 请求数、错误数；
+- 拦截 / 透传数量；
+- 最近访问时间；
+- 访问过的主机列表；
+- User-Agent 列表。
+
+### JS 规则工作区
+
+“JS 规则”页用于管理所有 JavaScript 规则：
+
+- 左侧导航的“JS 规则”可以展开 `rules/` 文件夹，文件夹下显示已保存的规则文件；文件名自动补充 `.js`，并显示启用/停用状态。
+- 点击规则文件进入工作区。顶部显示规则名称、启用状态、优先级、超时和匹配条件摘要，并提供启用/停用开关、“保存代码”“编辑规则”“删除”按钮。
+- 工作区右侧分为左右两栏：左侧是脚本代码编辑器，右侧是该规则的运行日志。
+- 代码编辑器基于 CodeMirror，支持 JavaScript 语法高亮、行号、括号匹配、自动闭合括号、上下文自动补全；输入时可触发补全，也可用 `Ctrl+Space` 手动触发。
+- 运行日志显示该规则命中的 Flow、请求阶段/响应阶段、动作、耗时、客户端 IP、状态码、错误和 `ctx.log` 输出；支持刷新，点击日志条目可打开对应 Flow 详情。
+- “保存代码”只保存当前规则脚本；“编辑规则”打开现有规则表单，可修改名称、优先级、超时、匹配条件和脚本代码。
+- “新建规则”弹窗提供规则元数据、匹配条件、脚本模板、脚本编辑器和测试面板。测试规则不会发送真实网络请求，可分别测试 `onRequest` 和 `onResponse` 阶段。
+
+### 推断域名与主题
+
+- **推断域名**：默认开启，服务端保存到 `data/settings.json`。开启时，裸 IP 请求在列表中优先显示上游证书 CN/SAN 推断出的域名；关闭后显示真实 Host/IP，但证书 CN/SAN 仍保留在 Flow 详情中。该开关只影响控制台展示，不改变透明代理的上游连接或实际拦截行为。
+- **主题**：支持 `自动`、`白天`、`夜间`。选择结果保存在浏览器 `localStorage` 的 `scriptmitm.theme`；`自动` 会跟随系统 `prefers-color-scheme`，系统主题变化时同步更新。
+
 ## JavaScript 规则
 
-控制台“JS 规则”中可以新建、启停、编辑、删除和测试规则。规则按优先级排序执行；规则匹配字段：
+控制台“JS 规则”中可以新建、启停、编辑、删除和测试规则。左侧文件夹显示规则文件，点击文件后右侧分栏编辑脚本并查看运行日志。规则按优先级排序执行；规则匹配字段：
 
 | 字段 | 说明 |
 | --- | --- |
@@ -343,6 +428,45 @@ function onRequest(ctx) {
 
 也可以调用 `ctx.respond({ status: 403, body: "blocked" })`。
 
+### 示例：按 query 参数修改 JSON 响应
+
+例如针对下面的请求：
+
+```text
+GET https://license.autotouch.net/license?v=4&id=QRY5619TPF
+```
+
+可以创建一条规则，匹配条件设为：
+
+| 字段 | 值 |
+| --- | --- |
+| `host` | `license.autotouch.net` |
+| `methods` | `["GET"]` |
+| `pathRegex` | `^/license$` |
+
+然后在 `onResponse` 中检查 `id` 参数并改写响应：
+
+```js
+function onResponse(ctx) {
+  const query = "&" + String(ctx.request.query || "") + "&";
+  if (query.indexOf("&id=QRY5619TPF&") === -1) {
+    return { action: "continue" };
+  }
+
+  ctx.response.setJson({
+    validated: true,
+    key: "QRY5619TPF",
+    create_time: "2026-12-26 00:00:00",
+    scriptmitm: true
+  });
+  ctx.response.headers["Content-Type"] = "application/json; charset=utf-8";
+  ctx.log("autotouch license response rewritten");
+  return { action: "continue" };
+}
+```
+
+这个示例只会在响应阶段修改匹配请求的 JSON，不会直接伪造上游请求；如果只需要本地测试而不访问上游，可以在 `onRequest` 中直接返回响应对象。示例仅用于你有权测试的接口。
+
 ### 脚本 API
 
 - `ctx.request`：`method`、`url`、`scheme`、`host`、`port`、`path`、`query`、`clientIp`、`headers`、`bodyTruncated`、`bodySize`
@@ -362,6 +486,10 @@ Body 超过 `MAX_BODY_BYTES` 时会截断，并设置 `bodyTruncated`。脚本�
 | --- | --- | --- |
 | `IMAGE` | `scriptmitm:local` | Compose 使用的镜像 |
 | `HOST_DATA_DIR` | `./data` | 宿主机数据目录，容器内固定为 `/data` |
+| `DATA_DIR` | `/data` | 容器内数据目录 |
+| `HTTP_LISTEN` | `0.0.0.0:15080` | 透明 HTTP 监听地址 |
+| `HTTPS_LISTEN` | `0.0.0.0:15443` | 透明 HTTPS 监听地址 |
+| `WEB_LISTEN` | `0.0.0.0:8080` | Web 控制台监听地址 |
 | `LAN_IFACE` | `eth0` | 容器内网卡，macvlan 场景不要改成 `eno1` |
 | `LAN_SUBNET` | `192.168.0.0/24` | 局域网网段 |
 | `LAN_GATEWAY` | `192.168.0.1` | 路由器地址 |
@@ -376,13 +504,49 @@ Body 超过 `MAX_BODY_BYTES` 时会截断，并设置 `bodyTruncated`。脚本�
 | `CERT_MODE` | `rootca` | HTTPS 证书模式：`rootca` 使用持久化 Root CA 动态签发普通叶证书，`malformed` 使用旧畸形叶证书链 |
 | `STRICT_NETWORK_SETUP` | `false` | 网络初始化失败时是否拒绝启动 |
 | `PASSTHROUGH_ON_FAILURE` | `true` | 上游证书获取或 MITM 失败时透传 |
+| `PASSTHROUGH_TTL` | `30m` | MITM 失败后透传缓存的有效期 |
 | `MITM_BYPASS_DOMAINS` | 内置 Apple 系统服务列表 | 始终透传的域名，逗号分隔；留空使用内置 Apple 列表，`none` 禁用，`*` 全部透传 |
-| `REDACT_SENSITIVE_HEADERS` | `true` | 控制台展示前脱敏敏感头 |
+| `SENSITIVE_HEADERS` | `authorization,cookie,set-cookie,proxy-authorization` | 需要脱敏的请求/响应头名称，逗号分隔 |
+| `REDACT_SENSITIVE_HEADERS` | `true` | 是否在服务端保存/展示前脱敏敏感头 |
 | `MAX_BODY_BYTES` | `2097152` | 单次捕获 Body 上限（字节） |
 | `MAX_DECOMPRESSED_BYTES` | `8388608` | 解压后 Body 上限（字节） |
 | `FLOW_LIMIT` | `5000` | 内存中保留的 Flow 数量 |
 | `RULE_TIMEOUT_DEFAULT_MS` | `300` | JS 规则默认超时 |
 | `RULE_TIMEOUT_MAX_MS` | `5000` | JS 规则最大超时 |
+| `LOG_LEVEL` | `info` | 服务日志级别 |
+
+## 敏感请求头显示与脱敏
+
+默认配置 `REDACT_SENSITIVE_HEADERS=true`。代理在把 Flow 保存到内存和广播到控制台之前，会将 `SENSITIVE_HEADERS` 中的头替换为 `[REDACTED]`。默认列表是：
+
+```text
+authorization
+cookie
+set-cookie
+proxy-authorization
+```
+
+因此默认情况下，控制台的请求头/响应头字段不会拿到这些原始值。需要注意的是，规则脚本执行阶段仍可能访问到原始请求头；如果脚本中调用 `ctx.log(ctx.request.headers.Cookie)`，敏感值可能进入规则日志。除非确实需要调试，否则不要记录敏感头。
+
+如果需要在受控内网中查看原始 Cookie、Authorization 等值，在 `.env` 中设置：
+
+```dotenv
+REDACT_SENSITIVE_HEADERS=false
+```
+
+需要调整脱敏字段列表时，可以同时设置：
+
+```dotenv
+SENSITIVE_HEADERS=authorization,cookie,set-cookie,proxy-authorization
+```
+
+修改 `.env` 后必须重新创建容器：
+
+```bash
+docker compose up -d --no-build --force-recreate
+```
+
+> 安全警告：关闭脱敏后，原始 Cookie、Authorization、Set-Cookie 等凭据会出现在控制台、Flow 数据和规则日志中。只应在明确授权的受控局域网中临时使用，调试完成后恢复 `REDACT_SENSITIVE_HEADERS=true`，并限制 8080 端口的访问范围。
 
 ## 已知限制与排查
 
