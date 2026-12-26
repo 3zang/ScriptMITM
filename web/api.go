@@ -69,6 +69,7 @@ func (s *Server) handleFlows(w http.ResponseWriter, r *http.Request) {
 			Method: query.Get("method"),
 			Status: query.Get("status"),
 			Client: query.Get("client"),
+			RuleID: query.Get("ruleId"),
 		})
 		if limit <= 0 {
 			limit = 100

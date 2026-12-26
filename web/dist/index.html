@@ -3,13 +3,25 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="dark">
+  <meta name="color-scheme" content="dark light">
   <title>ScriptMitm 控制台</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%2314b8a6'/%3E%3Ctext x='32' y='41' text-anchor='middle' font-family='Arial' font-size='26' font-weight='700' fill='white'%3ESM%3C/text%3E%3C/svg%3E">
+  <script src="/theme-init.js"></script>
+  <link rel="stylesheet" href="/vendor/codemirror/lib/codemirror.css">
+  <link rel="stylesheet" href="/vendor/codemirror/addon/hint/show-hint.css">
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
   <div id="loginView" class="login-shell">
     <form id="loginForm" class="login-card" autocomplete="off">
+      <label class="login-theme-control">
+        <span class="muted">主题</span>
+        <select class="theme-select" data-theme-select aria-label="主题">
+          <option value="auto">自动</option>
+          <option value="light">白天</option>
+          <option value="dark">夜间</option>
+        </select>
+      </label>
       <div class="brand-mark">SM</div>
       <h1>ScriptMitm</h1>
       <p class="muted">透明代理控制台 · 请登录后管理流量与脚本规则</p>
@@ -36,11 +48,12 @@
         </div>
       </div>
       <nav class="nav" aria-label="主导航">
-        <button class="nav-item active" data-view="overview"><span>◫</span>概览</button>
-        <button class="nav-item" data-view="flows"><span>⇄</span>网络请求</button>
-        <button class="nav-item" data-view="devices"><span>◉</span>设备</button>
-        <button class="nav-item" data-view="rules"><span>{ }</span>JS 规则</button>
+        <button class="nav-item active" data-view="overview"><span class="nav-icon">◫</span><span class="nav-label">概览</span></button>
+        <button class="nav-item" data-view="flows"><span class="nav-icon">⇄</span><span class="nav-label">网络请求</span></button>
+        <button class="nav-item" data-view="devices"><span class="nav-icon">◉</span><span class="nav-label">设备</span></button>
+        <button class="nav-item nav-folder-toggle" data-view="rules" id="rulesNavButton" aria-expanded="false" aria-controls="rulesFolder"><span class="nav-icon">{ }</span><span class="nav-label">JS 规则</span><span class="nav-chevron">›</span></button>
       </nav>
+      <div id="rulesFolder" class="rules-folder hidden"></div>
       <div class="sidebar-foot">
         <div class="gateway-chip">
           <span class="dot online"></span>
@@ -63,6 +76,14 @@
           <p id="pageSubtitle" class="muted">网关状态与最近流量</p>
         </div>
         <div class="topbar-actions">
+          <label class="theme-control">
+            <span class="muted">主题</span>
+            <select class="theme-select" data-theme-select aria-label="主题">
+              <option value="auto">自动</option>
+              <option value="light">白天</option>
+              <option value="dark">夜间</option>
+            </select>
+          </label>
           <span id="wsBadge" class="badge neutral"><span class="dot"></span>实时连接中</span>
           <button id="refreshButton" class="btn ghost">刷新</button>
         </div>
@@ -226,11 +247,60 @@
         <div class="rules-toolbar">
           <div>
             <h2>JavaScript 规则</h2>
-            <p class="muted">按优先级从高到低执行，支持修改请求、响应或直接返回伪造响应。</p>
+            <p class="muted">左侧选择规则文件，右侧同时编辑脚本并查看该规则的运行日志。</p>
           </div>
           <button id="newRuleButton" class="btn primary">＋ 新建规则</button>
         </div>
-        <div id="rulesList" class="rules-list"></div>
+
+        <div id="rulesEmptyState" class="panel hidden">
+          <div class="empty-cell">还没有 JS 规则。点击“新建规则”开始编写。</div>
+        </div>
+
+        <div id="rulesWorkspace" class="rules-workspace hidden">
+          <div class="rules-workspace-head">
+            <div class="rules-workspace-title">
+              <div class="rule-title-line">
+                <span class="rule-file-icon">JS</span>
+                <strong id="ruleWorkspaceTitle"></strong>
+                <span id="ruleWorkspaceEnabledBadge" class="badge neutral"></span>
+              </div>
+              <div id="ruleWorkspaceMeta" class="rule-meta"></div>
+            </div>
+            <div class="rule-workspace-actions">
+              <label class="switch" title="启用 / 停用规则">
+                <input id="ruleWorkspaceEnabled" type="checkbox">
+                <span></span>
+              </label>
+              <button id="ruleWorkspaceSaveButton" class="btn primary small" type="button" disabled>保存代码</button>
+              <button id="ruleWorkspaceEditButton" class="btn ghost small" type="button">编辑规则</button>
+              <button id="ruleWorkspaceDeleteButton" class="btn danger small" type="button">删除</button>
+            </div>
+          </div>
+          <div class="rules-split">
+            <section class="rule-pane rule-editor-pane">
+              <div class="pane-head">
+                <div class="pane-title-line">
+                  <strong>脚本代码</strong>
+                  <span id="ruleEditorDirty" class="pane-status muted">已同步</span>
+                </div>
+                <span class="pane-hint">Ctrl+Space 补全</span>
+              </div>
+              <div class="rule-editor-shell">
+                <textarea id="ruleWorkspaceScript" class="code-editor" spellcheck="false" aria-label="规则脚本"></textarea>
+              </div>
+            </section>
+            <section class="rule-pane rule-logs-pane">
+              <div class="pane-head">
+                <div class="pane-title-line">
+                  <strong>运行日志</strong>
+                  <span id="ruleLogsSummary" class="pane-status muted"></span>
+                </div>
+                <button id="ruleLogsRefreshButton" class="btn ghost small" type="button">刷新</button>
+              </div>
+              <div id="ruleLogsList" class="rule-logs-list"></div>
+            </section>
+          </div>
+        </div>
       </section>
     </main>
   </div>
@@ -323,10 +393,10 @@
           </label>
         </fieldset>
 
-        <label class="field">
+        <div class="field">
           <span>脚本代码</span>
-          <textarea id="ruleScript" class="code-editor" spellcheck="false" rows="18"></textarea>
-        </label>
+          <textarea id="ruleScript" class="code-editor" spellcheck="false" rows="18" title="Ctrl+Space 代码补全"></textarea>
+        </div>
 
         <details class="test-panel">
           <summary>测试规则（不会发送真实网络请求）</summary>
@@ -401,6 +471,12 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
+  <script src="/vendor/codemirror/lib/codemirror.js"></script>
+  <script src="/vendor/codemirror/mode/javascript/javascript.js"></script>
+  <script src="/vendor/codemirror/addon/edit/closebrackets.js"></script>
+  <script src="/vendor/codemirror/addon/edit/matchbrackets.js"></script>
+  <script src="/vendor/codemirror/addon/hint/show-hint.js"></script>
+  <script src="/vendor/codemirror/addon/hint/javascript-hint.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

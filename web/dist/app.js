@@ -15,6 +15,17 @@ const state = {
   detail: null,
   drawerTab: 'overview',
   editingRule: null,
+  selectedRuleId: null,
+  rulesFolderOpen: false,
+  loadingRules: false,
+  ruleLogs: [],
+  ruleLogsRuleId: null,
+  ruleLogsTotal: 0,
+  ruleLogsError: '',
+  loadingRuleLogs: false,
+  ruleLogsRequestToken: 0,
+  workspaceDirty: false,
+  syncingWorkspace: false,
   ws: null,
   reconnectTimer: null,
   statusTimer: null,
@@ -57,6 +68,193 @@ const RULE_TEMPLATES = {
   };
 }`,
 };
+
+const THEME_STORAGE_KEY = 'scriptmitm.theme';
+const themeMedia = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
+let modalEditor = null;
+let workspaceEditor = null;
+
+const SCRIPT_HINT_CONTEXT = {
+  ctx: {
+    request: {
+      method: 'GET',
+      url: 'https://example.com/',
+      scheme: 'https',
+      host: 'example.com',
+      port: 443,
+      path: '/',
+      query: '',
+      clientIp: '192.168.0.1',
+      headers: {},
+      bodyTruncated: false,
+      bodySize: 0,
+      bodyText: function() {},
+      bodyBase64: function() {},
+      json: function() {},
+      setBody: function() {},
+      setBodyBase64: function() {},
+      setJson: function() {},
+    },
+    response: {
+      status: 200,
+      headers: {},
+      bodyTruncated: false,
+      bodySize: 0,
+      bodyText: function() {},
+      bodyBase64: function() {},
+      json: function() {},
+      setBody: function() {},
+      setBodyBase64: function() {},
+      setJson: function() {},
+    },
+    flow: {
+      id: '',
+      clientIp: '',
+      scheme: 'https',
+      protocol: 'https',
+      host: '',
+      port: 443,
+      method: 'GET',
+    },
+    log: function() {},
+    stop: function() {},
+    respond: function() {},
+  },
+  onRequest: function(ctx) {},
+  onResponse: function(ctx) {},
+};
+
+function normalizeTheme(value) {
+  return value === 'light' || value === 'dark' || value === 'auto' ? value : 'auto';
+}
+
+function readThemePreference() {
+  try {
+    return normalizeTheme(localStorage.getItem(THEME_STORAGE_KEY));
+  } catch (_) {
+    return 'auto';
+  }
+}
+
+function refreshCodeEditors() {
+  setTimeout(() => {
+    if (modalEditor) modalEditor.refresh();
+    if (workspaceEditor) workspaceEditor.refresh();
+  }, 0);
+}
+
+function applyTheme(preference) {
+  const choice = normalizeTheme(preference);
+  const resolved = choice === 'auto'
+    ? (themeMedia && themeMedia.matches ? 'dark' : 'light')
+    : choice;
+  document.documentElement.dataset.theme = resolved;
+  document.documentElement.style.colorScheme = resolved;
+  document.querySelectorAll('[data-theme-select]').forEach(select => {
+    select.value = choice;
+  });
+  refreshCodeEditors();
+}
+
+function initTheme() {
+  applyTheme(readThemePreference());
+  document.querySelectorAll('[data-theme-select]').forEach(select => {
+    select.addEventListener('change', () => {
+      const choice = normalizeTheme(select.value);
+      try {
+        localStorage.setItem(THEME_STORAGE_KEY, choice);
+      } catch (_) {}
+      applyTheme(choice);
+    });
+  });
+  if (themeMedia) {
+    const onSystemThemeChange = () => {
+      if (readThemePreference() === 'auto') applyTheme('auto');
+    };
+    if (themeMedia.addEventListener) themeMedia.addEventListener('change', onSystemThemeChange);
+    else if (themeMedia.addListener) themeMedia.addListener(onSystemThemeChange);
+  }
+}
+
+function setupAutoHint(editor) {
+  editor.on('inputRead', (cm, change) => {
+    if (change.origin !== '+input') return;
+    const typed = (change.text || []).join('');
+    if (!/[A-Za-z0-9_$."'`]$/.test(typed)) return;
+    clearTimeout(cm._scriptmitmHintTimer);
+    cm._scriptmitmHintTimer = setTimeout(() => {
+      if (!cm.state.completionActive) cm.showHint({completeSingle: false});
+    }, 140);
+  });
+}
+
+function initCodeEditors() {
+  if (typeof CodeMirror === 'undefined') return;
+  const common = {
+    mode: 'javascript',
+    lineNumbers: true,
+    indentUnit: 2,
+    tabSize: 2,
+    indentWithTabs: false,
+    matchBrackets: true,
+    autoCloseBrackets: true,
+    spellcheck: false,
+    viewportMargin: 20,
+    theme: 'scriptmitm',
+    hintOptions: {
+      completeSingle: false,
+      useGlobalScope: true,
+      additionalContext: SCRIPT_HINT_CONTEXT,
+    },
+    extraKeys: {
+      'Ctrl-Space': 'autocomplete',
+      'Cmd-Space': 'autocomplete',
+      'Tab': (cm) => {
+        if (cm.somethingSelected()) cm.indentSelection('add');
+        else cm.replaceSelection('  ', 'end');
+      },
+      'Shift-Tab': 'indentLess',
+    },
+  };
+  modalEditor = CodeMirror.fromTextArea($('ruleScript'), common);
+  workspaceEditor = CodeMirror.fromTextArea($('ruleWorkspaceScript'), common);
+  setupAutoHint(modalEditor);
+  setupAutoHint(workspaceEditor);
+  workspaceEditor.on('change', () => {
+    if (state.syncingWorkspace) return;
+    updateWorkspaceDirty();
+  });
+}
+
+function setEditorValue(editor, textarea, value) {
+  const script = String(value == null ? '' : value);
+  if (editor) {
+    editor.setValue(script);
+    editor.clearHistory();
+  } else {
+    textarea.value = script;
+  }
+}
+
+function syncWorkspaceEditor(rule) {
+  const script = rule ? (rule.script || '') : '';
+  if (workspaceEditor) {
+    const current = workspaceEditor.getValue();
+    if (current === script) {
+      state.workspaceDirty = false;
+      updateWorkspaceDirty();
+      return;
+    }
+    state.syncingWorkspace = true;
+    workspaceEditor.setValue(script);
+    workspaceEditor.clearHistory();
+    state.syncingWorkspace = false;
+  } else {
+    $('ruleWorkspaceScript').value = script;
+  }
+  state.workspaceDirty = false;
+  updateWorkspaceDirty();
+}
 
 function esc(value) {
   return String(value == null ? '' : value)
@@ -593,43 +791,250 @@ function ruleMatchSummary(rule) {
   return parts.length ? parts.join(' · ') : '匹配全部请求';
 }
 
-async function loadRules() {
-  const data = await api('/api/rules');
-  state.rules = data.items || [];
-  renderRules();
+function updateRulesFolderVisibility() {
+  const folder = $('rulesFolder');
+  const button = $('rulesNavButton');
+  folder.classList.toggle('hidden', !state.rulesFolderOpen);
+  button.setAttribute('aria-expanded', state.rulesFolderOpen ? 'true' : 'false');
 }
 
-function renderRules() {
-  const list = $('rulesList');
-  if (!state.rules.length) {
-    list.innerHTML = '<div class="panel"><div class="empty-cell">还没有 JS 规则。点击“新建规则”开始编写。</div></div>';
+function ruleFileName(rule) {
+  const name = String(rule && rule.name || '未命名规则').trim() || '未命名规则';
+  return name.toLowerCase().endsWith('.js') ? name : name + '.js';
+}
+
+function selectedRule() {
+  return state.rules.find(rule => rule.id === state.selectedRuleId) || null;
+}
+
+function renderRules(options) {
+  options = options || {};
+  updateRulesFolderVisibility();
+  const folder = $('rulesFolder');
+  if (state.loadingRules && !state.rules.length) {
+    folder.innerHTML = '<div class="rules-folder-empty">加载中…</div>';
+  } else if (!state.rules.length) {
+    folder.innerHTML = '<div class="rules-folder-empty">暂无规则文件</div>';
+  } else {
+    folder.innerHTML = `<div class="rules-folder-label">
+        <span class="folder-icon">▾</span>
+        <span>rules/</span>
+        <span class="folder-count">${state.rules.length}</span>
+      </div>` + state.rules.map(rule => {
+      const active = rule.id === state.selectedRuleId;
+      const enabled = !!rule.enabled;
+      return `<button class="rule-file ${active ? 'active' : ''} ${enabled ? '' : 'disabled'}" type="button" data-rule-id="${esc(rule.id)}" title="${esc(rule.name || '未命名规则')}" ${active ? 'aria-current="true"' : ''}>
+        <span class="rule-file-icon">JS</span>
+        <span class="rule-file-name">${esc(ruleFileName(rule))}</span>
+        <span class="rule-file-state ${enabled ? 'enabled' : ''}" title="${enabled ? '已启用' : '已停用'}"></span>
+      </button>`;
+    }).join('');
+  }
+
+  const rule = selectedRule();
+  const empty = $('rulesEmptyState');
+  const workspace = $('rulesWorkspace');
+  if (!rule) {
+    empty.classList.remove('hidden');
+    empty.innerHTML = `<div class="empty-cell">${state.loadingRules ? '正在加载规则…' : '还没有 JS 规则。点击“新建规则”开始编写。'}</div>`;
+    workspace.classList.add('hidden');
+    if (options.syncEditor !== false) syncWorkspaceEditor(null);
+    updateWorkspaceDirty();
+    renderRuleLogs();
     return;
   }
-  list.innerHTML = state.rules.map(rule => {
-    const enabled = !!rule.enabled;
-    return `<article class="rule-card ${enabled ? '' : 'disabled'}" data-rule-id="${esc(rule.id)}">
-      <div class="rule-card-head">
-        <div>
-          <div class="rule-title-line">
-            <strong>${esc(rule.name || '未命名规则')}</strong>
-            <span class="badge ${enabled ? 'good' : 'neutral'}">${enabled ? '已启用' : '已停用'}</span>
-            <span class="badge info">优先级 ${esc(rule.priority)}</span>
-            <span class="badge neutral">${esc(rule.timeoutMs || 0)} ms</span>
-          </div>
-          <div class="rule-meta"><span class="badge purple">${esc(ruleMatchSummary(rule))}</span></div>
-        </div>
-        <div class="rule-actions">
-          <label class="switch" title="启用 / 停用">
-            <input type="checkbox" data-rule-toggle="${esc(rule.id)}" ${enabled ? 'checked' : ''}>
-            <span></span>
-          </label>
-          <button class="btn ghost small" data-rule-action="edit" data-rule-id="${esc(rule.id)}">编辑</button>
-          <button class="btn danger small" data-rule-action="delete" data-rule-id="${esc(rule.id)}">删除</button>
-        </div>
+
+  empty.classList.add('hidden');
+  workspace.classList.remove('hidden');
+  $('ruleWorkspaceTitle').textContent = rule.name || '未命名规则';
+  const enabled = !!rule.enabled;
+  const badge = $('ruleWorkspaceEnabledBadge');
+  badge.className = 'badge ' + (enabled ? 'good' : 'neutral');
+  badge.textContent = enabled ? '已启用' : '已停用';
+  $('ruleWorkspaceEnabled').checked = enabled;
+  const timeoutLabel = rule.timeoutMs ? `${esc(rule.timeoutMs)} ms` : '默认超时';
+  $('ruleWorkspaceMeta').innerHTML = `
+    <span class="badge info">优先级 ${esc(rule.priority || 0)}</span>
+    <span class="badge neutral">${timeoutLabel}</span>
+    <span class="badge purple">${esc(ruleMatchSummary(rule))}</span>`;
+
+  if (options.syncEditor !== false) syncWorkspaceEditor(rule);
+  updateWorkspaceDirty();
+  renderRuleLogs();
+  if (state.view === 'rules') refreshCodeEditors();
+}
+
+function updateWorkspaceDirty() {
+  const rule = selectedRule();
+  const current = workspaceEditor ? workspaceEditor.getValue() : $('ruleWorkspaceScript').value;
+  const dirty = !!rule && current !== (rule.script || '');
+  state.workspaceDirty = dirty;
+  const status = $('ruleEditorDirty');
+  status.textContent = dirty ? '有未保存修改' : '已同步';
+  status.className = 'pane-status ' + (dirty ? 'dirty' : 'muted');
+  $('ruleWorkspaceSaveButton').disabled = !dirty || !current.trim();
+  $('ruleWorkspaceEditButton').disabled = !rule;
+  $('ruleWorkspaceDeleteButton').disabled = !rule;
+}
+
+function flowHasRuleHit(flow, ruleId) {
+  return !!(flow && ruleId && Array.isArray(flow.ruleHits) &&
+    flow.ruleHits.some(hit => hit.ruleId === ruleId));
+}
+
+function ruleLogEntries(ruleId) {
+  const entries = [];
+  (state.ruleLogs || []).forEach(flow => {
+    (flow.ruleHits || []).forEach(hit => {
+      if (hit.ruleId === ruleId) entries.push({flow, hit});
+    });
+  });
+  return entries;
+}
+
+function ruleLogEntryHtml(entry) {
+  const flow = entry.flow || {};
+  const hit = entry.hit || {};
+  const host = originDomain(flow) || flow.host || '—';
+  const path = (flow.path || '/') + (flow.url && flow.url.includes('?') && !String(flow.path || '').includes('?') ? '?' + flow.url.split('?')[1] : '');
+  const phase = hit.phase === 'response' ? '响应阶段' : '请求阶段';
+  const action = hit.action || 'pass';
+  const logs = Array.isArray(hit.logs) ? hit.logs : [];
+  return `<article class="rule-log-entry ${hit.error ? 'has-error' : ''}" data-flow-id="${esc(flow.id || '')}" tabindex="0" role="button">
+    <div class="rule-log-head">
+      <div class="rule-log-request">
+        ${methodBadge(flow.method)}
+        <span class="rule-log-host">${esc(host)}</span>
+        <span class="rule-log-path">${esc(truncate(path, 120))}</span>
       </div>
-      <pre class="rule-script-preview">${esc(rule.script || '')}</pre>
-    </article>`;
-  }).join('');
+      <time class="rule-log-time">${esc(fmtShortTime(flow.timestamp))}</time>
+    </div>
+    <div class="rule-log-meta">
+      <span class="badge info">${phase}</span>
+      <span class="badge neutral">${esc(action)}</span>
+      <span class="muted">${esc(fmtDuration(hit.durationMs))}</span>
+      <span class="muted">${esc(flow.clientIp || '')}</span>
+      <span class="muted">状态 ${esc(flow.status || '—')}</span>
+    </div>
+    ${hit.error ? `<div class="rule-log-error">${esc(hit.error)}</div>` : ''}
+    ${logs.length ? `<pre class="rule-log-output">${esc(logs.join('\n'))}</pre>` : '<div class="rule-log-output muted">无 ctx.log 输出</div>'}
+  </article>`;
+}
+
+function renderRuleLogs() {
+  const summary = $('ruleLogsSummary');
+  const list = $('ruleLogsList');
+  const rule = selectedRule();
+  if (!rule) {
+    summary.textContent = '';
+    list.innerHTML = '<div class="rule-logs-placeholder">选择规则文件后查看运行日志</div>';
+    return;
+  }
+  if (state.loadingRuleLogs && state.ruleLogsRuleId === rule.id) {
+    summary.textContent = '加载中…';
+  } else if (state.ruleLogsError) {
+    summary.textContent = '加载失败';
+  } else {
+    const entries = ruleLogEntries(rule.id);
+    const suffix = state.ruleLogsTotal > state.ruleLogs.length ? ` · 共 ${state.ruleLogsTotal} 个请求` : '';
+    summary.textContent = `${entries.length} 条命中${suffix}`;
+  }
+  if (state.ruleLogsError) {
+    list.innerHTML = `<div class="rule-log-empty">日志加载失败：${esc(state.ruleLogsError)}</div>`;
+    return;
+  }
+  const entries = ruleLogEntries(rule.id);
+  if (!entries.length) {
+    list.innerHTML = state.loadingRuleLogs
+      ? '<div class="rule-log-empty">正在加载该规则的运行日志…</div>'
+      : '<div class="rule-log-empty">还没有命中记录。规则执行后，ctx.log() 输出会显示在这里。</div>';
+    return;
+  }
+  list.innerHTML = entries.map(ruleLogEntryHtml).join('');
+}
+
+async function loadRuleLogs(ruleId, options) {
+  options = options || {};
+  if (!ruleId) {
+    state.ruleLogs = [];
+    state.ruleLogsRuleId = null;
+    state.ruleLogsError = '';
+    state.loadingRuleLogs = false;
+    renderRuleLogs();
+    return;
+  }
+  if (!options.force && state.loadingRuleLogs && state.ruleLogsRuleId === ruleId) return;
+  const token = ++state.ruleLogsRequestToken;
+  if (state.ruleLogsRuleId !== ruleId) state.ruleLogs = [];
+  state.ruleLogsRuleId = ruleId;
+  state.ruleLogsError = '';
+  state.loadingRuleLogs = true;
+  renderRuleLogs();
+  try {
+    const data = await api('/api/flows?limit=200&offset=0&ruleId=' + encodeURIComponent(ruleId));
+    if (token !== state.ruleLogsRequestToken || state.selectedRuleId !== ruleId) return;
+    state.ruleLogs = data.items || [];
+    state.ruleLogsTotal = Number(data.total) || 0;
+  } catch (err) {
+    if (token !== state.ruleLogsRequestToken || state.selectedRuleId !== ruleId) return;
+    state.ruleLogsError = err.message || '未知错误';
+  } finally {
+    if (token === state.ruleLogsRequestToken && state.selectedRuleId === ruleId) {
+      state.loadingRuleLogs = false;
+      renderRuleLogs();
+    }
+  }
+}
+
+function selectRule(id) {
+  if (!state.rules.some(rule => rule.id === id)) return;
+  const changed = state.selectedRuleId !== id;
+  state.selectedRuleId = id;
+  if (changed) {
+    state.workspaceDirty = false;
+    state.ruleLogs = [];
+    state.ruleLogsRuleId = null;
+    state.ruleLogsTotal = 0;
+    state.ruleLogsError = '';
+    renderRules({syncEditor: true});
+    loadRuleLogs(id, {force: true}).catch(() => {});
+  } else {
+    renderRules({syncEditor: false});
+  }
+  if (workspaceEditor) setTimeout(() => workspaceEditor.focus(), 0);
+}
+
+async function loadRules(options) {
+  options = options || {};
+  state.loadingRules = true;
+  if (state.view === 'rules' && !state.rules.length) renderRules({syncEditor: false});
+  try {
+    const data = await api('/api/rules');
+    state.rules = data.items || [];
+    const previousId = state.selectedRuleId;
+    if (!state.rules.some(rule => rule.id === state.selectedRuleId)) {
+      state.selectedRuleId = state.rules.length ? state.rules[0].id : null;
+    }
+    const selectionChanged = previousId !== state.selectedRuleId;
+    const shouldSync = options.syncEditor !== undefined
+      ? options.syncEditor
+      : (selectionChanged || !state.workspaceDirty);
+    state.loadingRules = false;
+    renderRules({syncEditor: shouldSync});
+    if (!state.selectedRuleId) {
+      state.ruleLogs = [];
+      state.ruleLogsRuleId = null;
+      state.ruleLogsTotal = 0;
+      renderRuleLogs();
+    } else if (selectionChanged || state.ruleLogsRuleId !== state.selectedRuleId || options.refreshLogs) {
+      await loadRuleLogs(state.selectedRuleId, {force: true});
+    }
+  } finally {
+    if (state.loadingRules) {
+      state.loadingRules = false;
+      renderRules({syncEditor: options.syncEditor !== false && !state.workspaceDirty});
+    }
+  }
 }
 
 function openRuleModal(rule) {
@@ -645,12 +1050,13 @@ function openRuleModal(rule) {
   $('ruleMethods').value = (m.methods || []).join(', ');
   $('rulePathRegex').value = m.pathRegex || '';
   $('ruleClients').value = (m.clientCidrs || []).join(', ');
-  $('ruleScript').value = rule ? (rule.script || '') : RULE_TEMPLATES.header;
+  setEditorValue(modalEditor, $('ruleScript'), rule ? (rule.script || '') : RULE_TEMPLATES.header);
   $('ruleTemplate').value = '';
   $('testStatus').textContent = '';
   $('testResult').classList.add('hidden');
   $('testResult').textContent = '';
   $('ruleModal').classList.remove('hidden');
+  if (modalEditor) modalEditor.refresh();
   $('ruleName').focus();
 }
 
@@ -677,6 +1083,7 @@ function parseHeaderLines(text) {
 
 function ruleFromForm() {
   const base = state.editingRule || {};
+  const script = modalEditor ? modalEditor.getValue() : $('ruleScript').value;
   return {
     id: base.id || '',
     name: $('ruleName').value.trim(),
@@ -690,7 +1097,7 @@ function ruleFromForm() {
       pathRegex: $('rulePathRegex').value.trim(),
       clientCidrs: splitList($('ruleClients').value),
     },
-    script: $('ruleScript').value,
+    script,
   };
 }
 
@@ -701,19 +1108,43 @@ async function saveRule(event) {
   if (!rule.script.trim()) { toast('脚本不能为空', 'error'); return; }
   $('ruleSaveButton').disabled = true;
   try {
+    let saved;
     if (state.editingRule && state.editingRule.id) {
-      await api('/api/rules/' + encodeURIComponent(state.editingRule.id), {method: 'PUT', body: rule});
+      saved = await api('/api/rules/' + encodeURIComponent(state.editingRule.id), {method: 'PUT', body: rule});
       toast('规则已更新');
     } else {
-      await api('/api/rules', {method: 'POST', body: rule});
+      saved = await api('/api/rules', {method: 'POST', body: rule});
       toast('规则已创建');
     }
+    if (saved && saved.id) state.selectedRuleId = saved.id;
+    state.rulesFolderOpen = true;
+    state.workspaceDirty = false;
     closeRuleModal();
-    await Promise.all([loadRules(), loadStatus()]);
+    await Promise.all([loadRules({syncEditor: true}), loadStatus()]);
   } catch (err) {
     toast(err.message, 'error');
   } finally {
     $('ruleSaveButton').disabled = false;
+  }
+}
+
+async function saveWorkspaceRule() {
+  const rule = selectedRule();
+  if (!rule) return;
+  const script = workspaceEditor ? workspaceEditor.getValue() : $('ruleWorkspaceScript').value;
+  if (!script.trim()) { toast('脚本不能为空', 'error'); return; }
+  const updated = Object.assign({}, rule, {script: script});
+  $('ruleWorkspaceSaveButton').disabled = true;
+  try {
+    const saved = await api('/api/rules/' + encodeURIComponent(rule.id), {method: 'PUT', body: updated});
+    const index = state.rules.findIndex(item => item.id === rule.id);
+    if (index >= 0) state.rules[index] = saved || updated;
+    state.workspaceDirty = false;
+    renderRules({syncEditor: true});
+    toast('脚本已保存');
+  } catch (err) {
+    toast(err.message, 'error');
+    updateWorkspaceDirty();
   }
 }
 
@@ -722,12 +1153,13 @@ async function toggleRule(id, enabled) {
   if (!rule) return;
   const updated = Object.assign({}, rule, {enabled: enabled});
   try {
-    await api('/api/rules/' + encodeURIComponent(id), {method: 'PUT', body: updated});
-    rule.enabled = enabled;
-    renderRules();
+    const saved = await api('/api/rules/' + encodeURIComponent(id), {method: 'PUT', body: updated});
+    const index = state.rules.findIndex(item => item.id === id);
+    if (index >= 0) state.rules[index] = saved || updated;
+    renderRules({syncEditor: !state.workspaceDirty});
     toast(enabled ? '规则已启用' : '规则已停用');
   } catch (err) {
-    renderRules();
+    renderRules({syncEditor: !state.workspaceDirty});
     toast(err.message, 'error');
   }
 }
@@ -737,7 +1169,14 @@ async function deleteRule(id) {
   if (!rule || !confirm(`确定删除规则“${rule.name}”吗？`)) return;
   try {
     await api('/api/rules/' + encodeURIComponent(id), {method: 'DELETE'});
-    await Promise.all([loadRules(), loadStatus()]);
+    if (state.selectedRuleId === id) {
+      state.selectedRuleId = null;
+      state.workspaceDirty = false;
+      state.ruleLogs = [];
+      state.ruleLogsRuleId = null;
+      state.ruleLogsTotal = 0;
+    }
+    await Promise.all([loadRules({syncEditor: true, refreshLogs: true}), loadStatus()]);
     toast('规则已删除');
   } catch (err) {
     toast(err.message, 'error');
@@ -849,6 +1288,7 @@ function connectWebSocket() {
 
 let statusRefreshTimer = null;
 let flowsRefreshTimer = null;
+let ruleLogsRefreshTimer = null;
 
 function scheduleStatusRefresh() {
   clearTimeout(statusRefreshTimer);
@@ -866,6 +1306,15 @@ function scheduleFlowsRefresh() {
   }, 350);
 }
 
+function scheduleRuleLogsRefresh() {
+  clearTimeout(ruleLogsRefreshTimer);
+  ruleLogsRefreshTimer = setTimeout(() => {
+    if (state.authenticated && state.view === 'rules' && state.selectedRuleId) {
+      loadRuleLogs(state.selectedRuleId, {force: true}).catch(() => {});
+    }
+  }, 500);
+}
+
 function handleRealtimeEvent(type, data) {
   if (type === 'flow' && data) {
     state.recentFlows.unshift(data);
@@ -877,6 +1326,9 @@ function handleRealtimeEvent(type, data) {
     }
     if (state.view === 'flows') {
       scheduleFlowsRefresh();
+    }
+    if (state.view === 'rules' && state.selectedRuleId && flowHasRuleHit(data, state.selectedRuleId)) {
+      scheduleRuleLogsRefresh();
     }
     scheduleStatusRefresh();
     return;
@@ -890,11 +1342,19 @@ function handleRealtimeEvent(type, data) {
     if (state.view === 'overview') {
       $('recentFlowsBody').innerHTML = '<tr><td colspan="7" class="empty-cell">还没有捕获到请求。</td></tr>';
     }
+    if (state.selectedRuleId) {
+      state.ruleLogs = [];
+      state.ruleLogsTotal = 0;
+      state.ruleLogsError = '';
+      renderRuleLogs();
+    }
     scheduleStatusRefresh();
     return;
   }
   if (type === 'rules_changed') {
-    if (state.view === 'rules') loadRules().catch(() => {});
+    if (state.view === 'rules') {
+      loadRules({syncEditor: !state.workspaceDirty}).catch(() => {});
+    }
     scheduleStatusRefresh();
   }
 }
@@ -926,7 +1386,13 @@ function bindEvents() {
     showLogin();
   });
 
-  document.querySelectorAll('.nav-item').forEach(button => {
+  $('rulesNavButton').addEventListener('click', () => {
+    const alreadyViewingRules = state.view === 'rules';
+    state.rulesFolderOpen = alreadyViewingRules ? !state.rulesFolderOpen : true;
+    switchView('rules');
+    updateRulesFolderVisibility();
+  });
+  document.querySelectorAll('.nav-item:not(#rulesNavButton)').forEach(button => {
     button.addEventListener('click', () => switchView(button.dataset.view));
   });
   document.querySelectorAll('[data-go-view]').forEach(button => {
@@ -938,7 +1404,7 @@ function bindEvents() {
     if (state.view === 'overview') jobs.push(loadRecentFlows());
     if (state.view === 'flows') jobs.push(loadFlows());
     if (state.view === 'devices') jobs.push(loadDevices());
-    if (state.view === 'rules') jobs.push(loadRules());
+    if (state.view === 'rules') jobs.push(loadRules({refreshLogs: true}));
     Promise.all(jobs).then(() => toast('已刷新')).catch(err => toast(err.message, 'error'));
   });
 
@@ -994,22 +1460,42 @@ function bindEvents() {
   });
   $('ruleTemplate').addEventListener('change', () => {
     const key = $('ruleTemplate').value;
-    if (key && RULE_TEMPLATES[key]) $('ruleScript').value = RULE_TEMPLATES[key];
+    if (key && RULE_TEMPLATES[key]) setEditorValue(modalEditor, $('ruleScript'), RULE_TEMPLATES[key]);
   });
   $('ruleForm').addEventListener('submit', saveRule);
   $('runRuleTestButton').addEventListener('click', runRuleTest);
-  $('rulesList').addEventListener('click', (event) => {
-    const button = event.target.closest('[data-rule-action]');
-    if (!button) return;
-    const id = button.dataset.ruleId;
-    const rule = state.rules.find(item => item.id === id);
-    if (button.dataset.ruleAction === 'edit' && rule) openRuleModal(rule);
-    if (button.dataset.ruleAction === 'delete') deleteRule(id);
+
+  $('rulesFolder').addEventListener('click', (event) => {
+    const button = event.target.closest('.rule-file[data-rule-id]');
+    if (button) selectRule(button.dataset.ruleId);
   });
-  $('rulesList').addEventListener('change', (event) => {
-    const input = event.target.closest('[data-rule-toggle]');
-    if (input) toggleRule(input.dataset.ruleToggle, input.checked);
+  $('ruleWorkspaceEnabled').addEventListener('change', (event) => {
+    if (state.selectedRuleId) toggleRule(state.selectedRuleId, event.target.checked);
   });
+  $('ruleWorkspaceSaveButton').addEventListener('click', saveWorkspaceRule);
+  $('ruleWorkspaceEditButton').addEventListener('click', () => {
+    const rule = selectedRule();
+    if (!rule) return;
+    const draft = Object.assign({}, rule, {
+      script: workspaceEditor ? workspaceEditor.getValue() : $('ruleWorkspaceScript').value,
+    });
+    openRuleModal(draft);
+  });
+  $('ruleWorkspaceDeleteButton').addEventListener('click', () => {
+    if (state.selectedRuleId) deleteRule(state.selectedRuleId);
+  });
+  $('ruleLogsRefreshButton').addEventListener('click', () => {
+    if (state.selectedRuleId) loadRuleLogs(state.selectedRuleId, {force: true}).catch(err => toast(err.message, 'error'));
+  });
+  const openFlowFromRuleLog = (event) => {
+    if (event.type === 'keydown' && event.key !== 'Enter' && event.key !== ' ') return;
+    const entry = event.target.closest('.rule-log-entry[data-flow-id]');
+    if (!entry || !entry.dataset.flowId) return;
+    if (event.type === 'keydown') event.preventDefault();
+    openFlow(entry.dataset.flowId);
+  };
+  $('ruleLogsList').addEventListener('click', openFlowFromRuleLog);
+  $('ruleLogsList').addEventListener('keydown', openFlowFromRuleLog);
 
   document.addEventListener('keydown', (event) => {
     if (event.key !== 'Escape') return;
@@ -1019,6 +1505,8 @@ function bindEvents() {
 }
 
 async function init() {
+  initTheme();
+  initCodeEditors();
   bindEvents();
   try {
     const session = await api('/api/session');

@@ -166,6 +166,7 @@ type Filter struct {
 	Method string
 	Status string
 	Client string
+	RuleID string
 }
 
 type Store struct {
@@ -313,13 +314,14 @@ func (s *Store) List(filter Filter) ([]Summary, int) {
 	client := strings.TrimSpace(filter.Client)
 	method := strings.ToUpper(strings.TrimSpace(filter.Method))
 	status := strings.ToLower(strings.TrimSpace(filter.Status))
+	ruleID := strings.TrimSpace(filter.RuleID)
 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	matched := make([]Summary, 0, min(filter.Limit, len(s.flows)))
 	total := 0
 	for _, f := range s.flows {
-		if !matchesFilter(f, query, host, client, method, status) {
+		if !matchesFilter(f, query, host, client, method, status, ruleID) {
 			continue
 		}
 		total++
@@ -330,7 +332,7 @@ func (s *Store) List(filter Filter) ([]Summary, int) {
 	return matched, total
 }
 
-func matchesFilter(f *Flow, query, host, client, method, status string) bool {
+func matchesFilter(f *Flow, query, host, client, method, status, ruleID string) bool {
 	if host != "" && !strings.Contains(strings.ToLower(f.Host), host) &&
 		!strings.Contains(strings.ToLower(f.TLS.OriginCommonName), host) &&
 		!tlsInfoMatchesHost(f.TLS, host) {
@@ -349,6 +351,18 @@ func matchesFilter(f *Flow, query, host, client, method, status string) bool {
 				return false
 			}
 		} else if value != status {
+			return false
+		}
+	}
+	if ruleID != "" {
+		matched := false
+		for _, hit := range f.RuleHits {
+			if hit.RuleID == ruleID {
+				matched = true
+				break
+			}
+		}
+		if !matched {
 			return false
 		}
 	}
