@@ -72,6 +72,10 @@ const RULE_TEMPLATES = {
 }`,
 };
 
+const RULE_TEMPLATE_URLS = {
+  'jd-loon': '/templates/jd-loon.js',
+};
+
 const THEME_STORAGE_KEY = 'scriptmitm.theme';
 const FLOW_GROUPING_STORAGE_KEY = 'scriptmitm.flowGrouping';
 const themeMedia = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
@@ -1682,7 +1686,24 @@ function bindEvents() {
   });
   $('ruleTemplate').addEventListener('change', () => {
     const key = $('ruleTemplate').value;
-    if (key && RULE_TEMPLATES[key]) setEditorValue(modalEditor, $('ruleScript'), RULE_TEMPLATES[key]);
+    if (!key) return;
+    if (RULE_TEMPLATES[key]) {
+      setEditorValue(modalEditor, $('ruleScript'), RULE_TEMPLATES[key]);
+      return;
+    }
+    const url = RULE_TEMPLATE_URLS[key];
+    if (!url) return;
+    fetch(url, {cache: 'no-store'})
+      .then(response => {
+        if (!response.ok) throw new Error('模板加载失败: HTTP ' + response.status);
+        return response.text();
+      })
+      .then(text => {
+        if ($('ruleTemplate').value === key) {
+          setEditorValue(modalEditor, $('ruleScript'), text);
+        }
+      })
+      .catch(err => toast(err.message || '模板加载失败', 'error'));
   });
   $('ruleForm').addEventListener('submit', saveRule);
   $('runRuleTestButton').addEventListener('click', runRuleTest);

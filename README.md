@@ -36,6 +36,7 @@ JavaScript 请求规则 → 正常 TLS 访问上游 → JavaScript 响应规则 
 - Web 控制台查看所有 Flow、TLS 信息、规则命中、脚本日志、请求/响应头和 Body，并支持按源 IP 聚合客户端设备。
 - 网络请求列表支持按域名合并收纳，分组可展开/收起，也可通过“域名分组”开关恢复平铺列表。
 - JavaScript 规则工作区支持规则文件夹、脚本代码高亮、自动补全、规则测试和运行日志分栏。
+- 内置“京东去广告（Loon 复刻）”脚本模板，可在新建规则时载入。
 - 支持按域名、正则、方法、路径和客户端 CIDR 匹配的 JavaScript 规则。
 - 支持请求/响应头与 Body 修改、JSON 改写、直接伪造响应、阻止后续规则。
 - 支持自动、白天、夜间三种控制台主题；推断域名开关持久化到 `data/settings.json`。
@@ -466,6 +467,25 @@ function onResponse(ctx) {
 ```
 
 这个示例只会在响应阶段修改匹配请求的 JSON，不会直接伪造上游请求；如果只需要本地测试而不访问上游，可以在 `onRequest` 中直接返回响应对象。示例仅用于你有权测试的接口。
+
+### 示例：京东 Loon 规则复刻模板
+
+控制台“新建规则”的“脚本模板”选择“京东去广告（Loon 复刻）”即可载入 `web/dist/templates/jd-loon.js`。该模板把提供的 Loon `[Rule]`、`[Rewrite]`、`[Script]` 合并为一条 ScriptMitm 规则，建议填写以下匹配条件：
+
+| 字段 | 值 |
+| --- | --- |
+| `hostRegex` | `^(api\.m\.jd\.com|[A-Za-z0-9_]{32}\.jddebug\.com)$` |
+| `pathRegex` | `^/(client\.action|diagnose)$` |
+| `timeoutMs` | `1000`（建议） |
+
+模板行为与原始 Loon 配置的对应关系：
+
+- `http://<32位字符>.jddebug.com/diagnose?...`：请求阶段直接返回 `403`，阻止诊断请求；HTTPS 请求不会被这条规则拒绝。
+- `searchBoxWord`、`stationPullService`、`uniformRecommend0`、`uniformRecommend6`：请求阶段直接返回 `200 {}`，对应原配置的 Map Local。
+- `basicConfig`：响应阶段仅当字段已经存在时，将 `data.JDMessage.socketmonitor.isSocketEstablishedAhead`、`data.JDMessage.socketmonitor.isSocketReport`、`data.JDHttpToolKit.httpdns.httpdns` 改为 `0`，不会新增缺失字段。
+- `deliverLayer`、`getTabHomeInfo`、`myOrderInfo`、`orderTrackBusiness`、`personinfoBusiness`、`start`、`welcomeHome`：响应阶段执行从 `JD_remove_ads.js` 迁移的京东广告清理逻辑。
+
+ScriptMitm 的主机正则只匹配域名、路径正则只匹配路径，不包含协议和 query，因此模板在脚本内部再次检查协议、域名和 `functionId`。脚本保持 ES5 写法，以兼容 Goja 执行环境。
 
 ### 脚本 API
 
