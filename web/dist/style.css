@@ -230,6 +230,8 @@ button { cursor: pointer; }
 .mono { font-family: var(--mono); font-size: 12px; }
 .host-cell { max-width: 420px; }
 .host-name { font-weight: 600; color: var(--text); word-break: break-all; }
+.host-name.inferred { color: var(--accent); }
+.host-origin { color: var(--muted); font-family: var(--mono); font-size: 11px; word-break: break-all; }
 .path-name { color: var(--muted); font-family: var(--mono); font-size: 11px; word-break: break-all; }
 .method-badge {
   display: inline-block; min-width: 48px; text-align: center; padding: 3px 6px;

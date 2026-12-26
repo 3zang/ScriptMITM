@@ -11,15 +11,18 @@ import (
 	"sync"
 	"time"
 
+	"github.com/scriptmitm/scriptmitm/internal/certchain"
 	"github.com/scriptmitm/scriptmitm/internal/dataplane"
 )
 
 type connMeta struct {
-	Scheme      string
-	ClientIP    string
-	OrigDst     *net.TCPAddr
-	SNI         string
-	OriginCerts int
+	Scheme           string
+	ClientIP         string
+	OrigDst          *net.TCPAddr
+	SNI              string
+	OriginCerts      int
+	OriginCommonName string
+	OriginDNSNames   []string
 }
 
 type proxyMetaCarrier interface {
@@ -209,49 +212,67 @@ func isDirectListenAddr(dst *net.TCPAddr, listenPort int, containerIP string) bo
 	return false
 }
 
+type passthroughEntry struct {
+	at          time.Time
+	originCerts int
+	info        certchain.OriginInfo
+}
+
 type passthroughCache struct {
 	mu    sync.Mutex
 	ttl   time.Duration
-	items map[string]time.Time
+	items map[string]passthroughEntry
 }
 
 func newPassthroughCache(ttl time.Duration) *passthroughCache {
 	if ttl <= 0 {
 		ttl = 30 * time.Minute
 	}
-	return &passthroughCache{ttl: ttl, items: make(map[string]time.Time)}
+	return &passthroughCache{ttl: ttl, items: make(map[string]passthroughEntry)}
 }
 
 func (c *passthroughCache) key(clientIP, host string) string {
 	return strings.ToLower(strings.TrimSpace(clientIP)) + "|" + strings.ToLower(strings.TrimSpace(host))
 }
 
-func (c *passthroughCache) Add(clientIP, host string) {
+func (c *passthroughCache) Add(clientIP, host string, originCerts int, info certchain.OriginInfo) {
 	if c == nil || host == "" {
 		return
 	}
+	info.DNSNames = append([]string(nil), info.DNSNames...)
 	c.mu.Lock()
-	c.items[c.key(clientIP, host)] = time.Now()
+	c.items[c.key(clientIP, host)] = passthroughEntry{
+		at:          time.Now(),
+		originCerts: originCerts,
+		info:        info,
+	}
 	c.mu.Unlock()
 }
 
-func (c *passthroughCache) Has(clientIP, host string) bool {
+func (c *passthroughCache) Get(clientIP, host string) (int, certchain.OriginInfo, bool) {
 	if c == nil || host == "" {
-		return false
+		return 0, certchain.OriginInfo{}, false
 	}
 	now := time.Now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	key := c.key(clientIP, host)
-	at, ok := c.items[key]
+	entry, ok := c.items[key]
 	if !ok {
-		return false
+		return 0, certchain.OriginInfo{}, false
 	}
-	if now.Sub(at) > c.ttl {
+	if now.Sub(entry.at) > c.ttl {
 		delete(c.items, key)
-		return false
+		return 0, certchain.OriginInfo{}, false
 	}
-	return true
+	info := entry.info
+	info.DNSNames = append([]string(nil), entry.info.DNSNames...)
+	return entry.originCerts, info, true
+}
+
+func (c *passthroughCache) Has(clientIP, host string) bool {
+	_, _, ok := c.Get(clientIP, host)
+	return ok
 }
 
 func relayBidirectional(a, b net.Conn) {

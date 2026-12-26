@@ -96,6 +96,31 @@ function truncate(value, max) {
   return s.length > max ? s.slice(0, max - 1) + '…' : s;
 }
 
+function isIPAddress(value) {
+  const s = String(value || '').trim().replace(/^\[/, '').replace(/\]$/, '');
+  if (!s) return false;
+  if (s.includes(':')) return /^[0-9a-f:.]+$/i.test(s);
+  const parts = s.split('.');
+  return parts.length === 4 && parts.every(part => /^\d{1,3}$/.test(part) && Number(part) <= 255);
+}
+
+function originDomain(flow) {
+  if (!flow || !isIPAddress(flow.host)) return '';
+  const tls = flow.tls || {};
+  const clean = value => String(value || '').trim().replace(/\.$/, '');
+  const names = [];
+  const add = value => {
+    const name = clean(value);
+    if (!name || isIPAddress(name)) return;
+    if (!names.some(existing => existing.toLowerCase() === name.toLowerCase())) names.push(name);
+  };
+  add(tls.originCommonName);
+  if (Array.isArray(tls.originDnsNames)) tls.originDnsNames.forEach(add);
+  const domainLike = name => /^(?:\*\.)?[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i.test(name);
+  return names.find(name => !name.includes('*') && domainLike(name)) ||
+    names.find(domainLike) || names.find(name => !name.includes('*')) || names[0] || '';
+}
+
 function statusClass(status) {
   if (status >= 200 && status < 300) return 'ok';
   if (status >= 300 && status < 400) return 'redirect';
@@ -130,6 +155,9 @@ function flagsHtml(flow) {
 
 function flowRow(flow, includeRuleHits) {
   const path = (flow.path || '/') + (flow.url && flow.url.includes('?') && !flow.path.includes('?') ? '?' + flow.url.split('?')[1] : '');
+  const inferred = originDomain(flow);
+  const hostTitle = inferred || flow.host || '—';
+  const hostOrigin = inferred ? `<div class="host-origin">${esc(flow.host || '')} · 证书推断</div>` : '';
   const ruleCell = includeRuleHits
     ? `<td>${flow.ruleHits && flow.ruleHits.length ? esc(flow.ruleHits.map(h => h.ruleName).join(', ')) : '<span class="muted">—</span>'}</td>`
     : '';
@@ -137,7 +165,7 @@ function flowRow(flow, includeRuleHits) {
     <td class="time-cell">${esc(fmtShortTime(flow.timestamp))}</td>
     <td class="mono">${esc(flow.clientIp || '—')}</td>
     <td>${methodBadge(flow.method)}</td>
-    <td class="host-cell"><div class="host-name">${esc(flow.host || '—')}</div><div class="path-name">${esc(truncate(path, 120))}</div></td>
+    <td class="host-cell"><div class="host-name ${inferred ? 'inferred' : ''}">${esc(hostTitle)}</div>${hostOrigin}<div class="path-name">${esc(truncate(path, 120))}</div></td>
     <td>${statusBadge(flow.status)}</td>
     <td class="nowrap">${esc(fmtDuration(flow.durationMs))}</td>
     ${ruleCell}
@@ -392,7 +420,7 @@ async function openFlow(id) {
   updateDrawerTabs();
   try {
     state.detail = await api('/api/flows/' + encodeURIComponent(id));
-    $('drawerTitle').textContent = (state.detail.method || '') + ' ' + (state.detail.host || '');
+    $('drawerTitle').textContent = (state.detail.method || '') + ' ' + (originDomain(state.detail) || state.detail.host || '');
     $('drawerSubtitle').textContent = state.detail.url || '';
     renderDrawer();
   } catch (err) {
@@ -417,6 +445,9 @@ function renderDrawer() {
   if (!f) return;
   updateDrawerTabs();
   if (state.drawerTab === 'overview') {
+    const tls = f.tls || {};
+    const inferred = originDomain(f);
+    const originDns = Array.isArray(tls.originDnsNames) ? tls.originDnsNames.join(', ') : '';
     $('drawerContent').innerHTML = `<dl class="detail-grid">
       ${detailRow('Flow ID', f.id)}
       ${detailRow('时间', fmtTime(f.timestamp))}
@@ -426,7 +457,10 @@ function renderDrawer() {
       ${detailRow('状态码', f.status || '-')}
       ${detailRow('耗时', fmtDuration(f.durationMs))}
       ${detailRow('结果', f.shortCircuited ? '脚本直接伪造响应' : (f.passthrough ? 'TLS 失败透传' : '透明代理拦截'))}
-      ${detailRow('TLS SNI', (f.tls && f.tls.serverName) || '-')}
+      ${detailRow('Host / SNI', tls.serverName || f.host || '-')}
+      ${detailRow('证书推断域名', inferred || '-')}
+      ${detailRow('上游证书 CN', tls.originCommonName || '-')}
+      ${detailRow('上游证书 SAN', originDns || '-')}
       ${detailRow('错误', f.error || '-')}
     </dl>`;
     return;
@@ -493,6 +527,7 @@ function renderTlsRulesTab(f) {
     ${hit.error ? `<div class="badge bad" style="margin-top:8px">${esc(hit.error)}</div>` : ''}
     ${hit.logs && hit.logs.length ? `<pre class="rule-hit-logs">${esc(hit.logs.join('\n'))}</pre>` : ''}
   </div>`).join('') : '<div class="muted">没有规则命中</div>';
+  const originDns = Array.isArray(tls.originDnsNames) ? tls.originDnsNames.join(', ') : '';
   return `<h3 class="section-title">TLS 信息</h3>
     <dl class="detail-grid">
       ${detailRow('SNI', tls.serverName)}
@@ -500,6 +535,8 @@ function renderTlsRulesTab(f) {
       ${detailRow('密码套件', tls.cipherSuite)}
       ${detailRow('ALPN', tls.alpn)}
       ${detailRow('上游证书数', tls.originCerts)}
+      ${detailRow('上游证书 CN', tls.originCommonName)}
+      ${detailRow('上游证书 SAN', originDns)}
       ${detailRow('上游校验', '已启用')}
     </dl>
     <h3 class="section-title">规则命中（${hits.length}）</h3>${hitHtml}`;

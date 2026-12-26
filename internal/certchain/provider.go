@@ -18,14 +18,22 @@ const (
 	defaultChainMax = 1024
 )
 
+type OriginInfo struct {
+	CommonName string
+	DNSNames   []string
+}
+
 type originEntry struct {
 	certs   [][]byte
+	info    OriginInfo
+	err     error
 	fetched time.Time
 }
 
 type originCall struct {
 	done  chan struct{}
 	certs [][]byte
+	info  OriginInfo
 	err   error
 }
 
@@ -79,45 +87,44 @@ func (p *Provider) CertificateForOrigin(origin [][]byte) (*tls.Certificate, erro
 	}, nil
 }
 
-func (p *Provider) CertificateForHost(ctx context.Context, host string, port int) (*tls.Certificate, int, error) {
+func (p *Provider) CertificateForHost(ctx context.Context, host string, port int) (*tls.Certificate, int, OriginInfo, error) {
 	host = NormalizeHost(host)
 	if host == "" {
-		return nil, 0, errors.New("empty origin host")
+		return nil, 0, OriginInfo{}, errors.New("empty origin host")
 	}
 	if port <= 0 || port > 65535 {
-		return nil, 0, fmt.Errorf("invalid origin port %d", port)
+		return nil, 0, OriginInfo{}, fmt.Errorf("invalid origin port %d", port)
 	}
-	origin, err := p.originChain(ctx, host, port)
+	origin, info, err := p.originChain(ctx, host, port)
 	if err != nil {
-		return nil, 0, err
+		return nil, len(origin), info, err
 	}
 	cert, err := p.CertificateForOrigin(origin)
 	if err != nil {
-		return nil, 0, err
+		return nil, len(origin), info, err
 	}
-	return cert, len(origin), nil
+	return cert, len(origin), info, nil
 }
 
-func (p *Provider) originChain(ctx context.Context, host string, port int) ([][]byte, error) {
+func (p *Provider) originChain(ctx context.Context, host string, port int) ([][]byte, OriginInfo, error) {
 	key := net.JoinHostPort(strings.ToLower(host), strconv.Itoa(port))
 	now := time.Now()
 
 	p.mu.Lock()
 	if entry, ok := p.cache[key]; ok && now.Sub(entry.fetched) < p.ttl {
 		certs := cloneChain(entry.certs)
+		info := cloneOriginInfo(entry.info)
+		err := entry.err
 		p.mu.Unlock()
-		return certs, nil
+		return certs, info, err
 	}
 	if call, ok := p.inflight[key]; ok {
 		p.mu.Unlock()
 		select {
 		case <-call.done:
-			if call.err != nil {
-				return nil, call.err
-			}
-			return cloneChain(call.certs), nil
+			return cloneChain(call.certs), cloneOriginInfo(call.info), call.err
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return nil, OriginInfo{}, ctx.Err()
 		}
 	}
 	call := &originCall{done: make(chan struct{})}
@@ -125,28 +132,32 @@ func (p *Provider) originChain(ctx context.Context, host string, port int) ([][]
 	p.mu.Unlock()
 
 	certs, err := p.fetch(ctx, host, port)
+	info := certificateInfo(certs)
 	if err == nil && p.verify {
 		err = verifyOriginChain(host, certs)
 	}
 
 	p.mu.Lock()
 	call.err = err
-	if err == nil {
+	call.info = cloneOriginInfo(info)
+	if len(certs) > 0 {
 		call.certs = cloneChain(certs)
 		p.pruneExpiredLocked(now)
 		if len(p.cache) >= p.max {
 			p.evictOldestLocked()
 		}
-		p.cache[key] = &originEntry{certs: cloneChain(certs), fetched: now}
+		p.cache[key] = &originEntry{
+			certs: cloneChain(certs), info: cloneOriginInfo(info), err: err, fetched: now,
+		}
 	}
 	delete(p.inflight, key)
 	close(call.done)
 	p.mu.Unlock()
 
 	if err != nil {
-		return nil, err
+		return cloneChain(certs), cloneOriginInfo(info), err
 	}
-	return cloneChain(certs), nil
+	return cloneChain(certs), cloneOriginInfo(info), nil
 }
 
 func (p *Provider) pruneExpiredLocked(now time.Time) {
@@ -226,6 +237,43 @@ func FetchOriginChain(ctx context.Context, host string, port int) ([][]byte, err
 		chain[i] = append([]byte(nil), cert.Raw...)
 	}
 	return chain, nil
+}
+
+func certificateInfo(certs [][]byte) OriginInfo {
+	if len(certs) == 0 {
+		return OriginInfo{}
+	}
+	leaf, err := x509.ParseCertificate(certs[0])
+	if err != nil {
+		return OriginInfo{}
+	}
+	info := OriginInfo{CommonName: strings.TrimSpace(leaf.Subject.CommonName)}
+	seen := make(map[string]struct{})
+	if info.CommonName != "" {
+		seen[strings.ToLower(info.CommonName)] = struct{}{}
+	}
+	for _, name := range leaf.DNSNames {
+		name = strings.TrimSuffix(strings.TrimSpace(name), ".")
+		if name == "" {
+			continue
+		}
+		key := strings.ToLower(name)
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		info.DNSNames = append(info.DNSNames, name)
+		if len(info.DNSNames) >= 12 {
+			break
+		}
+	}
+	return info
+}
+
+func cloneOriginInfo(in OriginInfo) OriginInfo {
+	out := in
+	out.DNSNames = append([]string(nil), in.DNSNames...)
+	return out
 }
 
 func NormalizeHost(host string) string {

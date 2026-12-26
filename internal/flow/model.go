@@ -14,11 +14,13 @@ import (
 )
 
 type TLSInfo struct {
-	ServerName  string `json:"serverName,omitempty"`
-	Version     string `json:"version,omitempty"`
-	CipherSuite string `json:"cipherSuite,omitempty"`
-	ALPN        string `json:"alpn,omitempty"`
-	OriginCerts int    `json:"originCerts,omitempty"`
+	ServerName       string   `json:"serverName,omitempty"`
+	Version          string   `json:"version,omitempty"`
+	CipherSuite      string   `json:"cipherSuite,omitempty"`
+	ALPN             string   `json:"alpn,omitempty"`
+	OriginCerts      int      `json:"originCerts,omitempty"`
+	OriginCommonName string   `json:"originCommonName,omitempty"`
+	OriginDNSNames   []string `json:"originDnsNames,omitempty"`
 }
 
 type RuleHit struct {
@@ -89,7 +91,7 @@ func (f *Flow) Summary() Summary {
 		ID: f.ID, Timestamp: f.Timestamp, ClientIP: f.ClientIP, Scheme: f.Scheme,
 		Protocol: f.Protocol, Method: f.Method, Host: f.Host, Port: f.Port,
 		Path: f.Path, URL: f.URL, Status: f.Status, DurationMs: f.DurationMs,
-		RuleHits: cloneHits(f.RuleHits), TLS: f.TLS, Error: f.Error,
+		RuleHits: cloneHits(f.RuleHits), TLS: cloneTLSInfo(f.TLS), Error: f.Error,
 		Intercepted: f.Intercepted, Passthrough: f.Passthrough,
 		ShortCircuited: f.ShortCircuited, ContentType: f.ContentType,
 	}
@@ -105,7 +107,14 @@ func (f *Flow) Clone() *Flow {
 	out.RequestBody = append([]byte(nil), f.RequestBody...)
 	out.ResponseBody = append([]byte(nil), f.ResponseBody...)
 	out.RuleHits = cloneHits(f.RuleHits)
+	out.TLS = cloneTLSInfo(f.TLS)
 	return &out
+}
+
+func cloneTLSInfo(in TLSInfo) TLSInfo {
+	out := in
+	out.OriginDNSNames = append([]string(nil), in.OriginDNSNames...)
+	return out
 }
 
 func cloneHeader(h http.Header) http.Header {
@@ -322,7 +331,9 @@ func (s *Store) List(filter Filter) ([]Summary, int) {
 }
 
 func matchesFilter(f *Flow, query, host, client, method, status string) bool {
-	if host != "" && !strings.Contains(strings.ToLower(f.Host), host) {
+	if host != "" && !strings.Contains(strings.ToLower(f.Host), host) &&
+		!strings.Contains(strings.ToLower(f.TLS.OriginCommonName), host) &&
+		!tlsInfoMatchesHost(f.TLS, host) {
 		return false
 	}
 	if client != "" && !strings.Contains(f.ClientIP, client) {
@@ -344,12 +355,22 @@ func matchesFilter(f *Flow, query, host, client, method, status string) bool {
 	if query != "" {
 		haystack := strings.ToLower(strings.Join([]string{
 			f.Host, f.Path, f.URL, f.Method, f.ClientIP, strconv.Itoa(f.Status), f.Error,
+			f.TLS.OriginCommonName, strings.Join(f.TLS.OriginDNSNames, " "),
 		}, " "))
 		if !strings.Contains(haystack, query) {
 			return false
 		}
 	}
 	return true
+}
+
+func tlsInfoMatchesHost(info TLSInfo, host string) bool {
+	for _, name := range info.OriginDNSNames {
+		if strings.Contains(strings.ToLower(name), host) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Store) Clear() error {

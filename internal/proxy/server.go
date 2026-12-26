@@ -201,20 +201,22 @@ func (p *Proxy) prepareTLSConn(raw net.Conn) (net.Conn, bool) {
 		port = origDst.Port
 	}
 	start := time.Now()
-	if p.cfg.PassthroughOnFailure && p.passthrough.Has(clientIP, sni) {
-		p.recordPassthroughFlow(clientIP, sni, port, "cached passthrough after previous MITM failure", start)
-		p.relayPassthrough(raw, rawHello, sni, origDst, port)
-		return nil, false
+	if p.cfg.PassthroughOnFailure {
+		if originCount, originInfo, ok := p.passthrough.Get(clientIP, sni); ok {
+			p.recordPassthroughFlow(clientIP, sni, port, originCount, originInfo, "cached passthrough after previous MITM failure", start)
+			p.relayPassthrough(raw, rawHello, sni, origDst, port)
+			return nil, false
+		}
 	}
 
 	fetchCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	cert, originCount, fetchErr := p.certs.CertificateForHost(fetchCtx, sni, port)
+	cert, originCount, originInfo, fetchErr := p.certs.CertificateForHost(fetchCtx, sni, port)
 	cancel()
 	if fetchErr != nil {
 		if p.cfg.PassthroughOnFailure {
-			p.passthrough.Add(clientIP, sni)
+			p.passthrough.Add(clientIP, sni, originCount, originInfo)
 		}
-		p.recordPassthroughFlow(clientIP, sni, port, "MITM certificate chain fetch failed: "+fetchErr.Error(), start)
+		p.recordPassthroughFlow(clientIP, sni, port, originCount, originInfo, "MITM certificate chain fetch failed: "+fetchErr.Error(), start)
 		p.relayPassthrough(raw, rawHello, sni, origDst, port)
 		return nil, false
 	}
@@ -230,15 +232,17 @@ func (p *Proxy) prepareTLSConn(raw net.Conn) (net.Conn, bool) {
 	cancel()
 	if handshakeErr != nil {
 		if p.cfg.PassthroughOnFailure {
-			p.passthrough.Add(clientIP, sni)
+			p.passthrough.Add(clientIP, sni, originCount, originInfo)
 		}
-		p.recordTLSHandshakeFailure(clientIP, sni, port, handshakeErr, start)
+		p.recordTLSHandshakeFailure(clientIP, sni, port, originCount, originInfo, handshakeErr, start)
 		_ = tlsConn.Close()
 		return nil, false
 	}
 	prefixed.meta = &connMeta{
 		Scheme: "https", ClientIP: clientIP, OrigDst: origDst,
 		SNI: sni, OriginCerts: originCount,
+		OriginCommonName: originInfo.CommonName,
+		OriginDNSNames:   append([]string(nil), originInfo.DNSNames...),
 	}
 	return tlsConn, true
 }
@@ -261,22 +265,34 @@ func (p *Proxy) relayPassthrough(raw net.Conn, rawHello []byte, host string, ori
 	relayBidirectional(raw, upstream)
 }
 
-func (p *Proxy) recordPassthroughFlow(clientIP, host string, port int, reason string, start time.Time) {
+func (p *Proxy) recordPassthroughFlow(clientIP, host string, port, originCerts int, originInfo certchain.OriginInfo, reason string, start time.Time) {
 	f := &flow.Flow{
 		ID: newFlowID(), Timestamp: start.UTC(), ClientIP: clientIP, Scheme: "https",
 		Protocol: "tls", Method: "TLS", Host: host, Port: port, Path: "/",
 		URL: "https://" + host + "/", Passthrough: true, Intercepted: false,
-		TLS: flow.TLSInfo{ServerName: host}, Error: reason,
+		TLS: flow.TLSInfo{
+			ServerName:       host,
+			OriginCerts:      originCerts,
+			OriginCommonName: originInfo.CommonName,
+			OriginDNSNames:   append([]string(nil), originInfo.DNSNames...),
+		},
+		Error: reason,
 	}
 	p.saveFlow(f, true)
 }
 
-func (p *Proxy) recordTLSHandshakeFailure(clientIP, host string, port int, err error, start time.Time) {
+func (p *Proxy) recordTLSHandshakeFailure(clientIP, host string, port, originCerts int, originInfo certchain.OriginInfo, err error, start time.Time) {
 	f := &flow.Flow{
 		ID: newFlowID(), Timestamp: start.UTC(), ClientIP: clientIP, Scheme: "https",
 		Protocol: "tls", Method: "TLS", Host: host, Port: port, Path: "/",
 		URL: "https://" + host + "/", Intercepted: true,
-		TLS: flow.TLSInfo{ServerName: host}, Error: "TLS MITM handshake failed: " + err.Error(),
+		TLS: flow.TLSInfo{
+			ServerName:       host,
+			OriginCerts:      originCerts,
+			OriginCommonName: originInfo.CommonName,
+			OriginDNSNames:   append([]string(nil), originInfo.DNSNames...),
+		},
+		Error: "TLS MITM handshake failed: " + err.Error(),
 	}
 	p.saveFlow(f, true)
 }
@@ -870,6 +886,8 @@ func tlsInfoForRequest(r *http.Request, meta *connMeta) flow.TLSInfo {
 	if meta != nil {
 		info.ServerName = meta.SNI
 		info.OriginCerts = meta.OriginCerts
+		info.OriginCommonName = meta.OriginCommonName
+		info.OriginDNSNames = append([]string(nil), meta.OriginDNSNames...)
 	}
 	if r.TLS != nil {
 		info.Version = tls.VersionName(r.TLS.Version)
