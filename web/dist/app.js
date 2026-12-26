@@ -9,6 +9,7 @@ const state = {
   flowLimit: 50,
   flowOffset: 0,
   flowGroupExpanded: {},
+  flowGrouping: true,
   recentFlows: [],
   devices: [],
   rules: [],
@@ -72,6 +73,7 @@ const RULE_TEMPLATES = {
 };
 
 const THEME_STORAGE_KEY = 'scriptmitm.theme';
+const FLOW_GROUPING_STORAGE_KEY = 'scriptmitm.flowGrouping';
 const themeMedia = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
 let modalEditor = null;
 let workspaceEditor = null;
@@ -680,7 +682,20 @@ async function loadFlows() {
   }
 }
 
+function setFlowGrouping(enabled, persist) {
+  state.flowGrouping = !!enabled;
+  const toggle = $('flowGroupingToggle');
+  if (toggle) toggle.checked = state.flowGrouping;
+  if (persist) {
+    try {
+      localStorage.setItem(FLOW_GROUPING_STORAGE_KEY, state.flowGrouping ? '1' : '0');
+    } catch (_) {}
+  }
+  renderFlows();
+}
+
 function setAllFlowGroupsExpanded(expanded) {
+  if (!state.flowGrouping) return;
   groupFlows(state.flows).forEach(group => {
     state.flowGroupExpanded[group.key] = !!expanded;
   });
@@ -688,14 +703,21 @@ function setAllFlowGroupsExpanded(expanded) {
 }
 
 function toggleFlowGroup(key) {
+  if (!state.flowGrouping) return;
   state.flowGroupExpanded[key] = !state.flowGroupExpanded[key];
   renderFlows();
 }
 
 function renderFlows() {
+  const groupButtonsDisabled = !state.flowGrouping || !state.flows.length;
+  $('flowGroupsExpandAll').disabled = groupButtonsDisabled;
+  $('flowGroupsCollapseAll').disabled = groupButtonsDisabled;
   if (!state.flows.length) {
     $('flowsBody').innerHTML = '<tr><td colspan="8" class="empty-cell">没有符合筛选条件的请求</td></tr>';
     $('flowCountLabel').textContent = `共 ${state.flowTotal} 条记录`;
+  } else if (!state.flowGrouping) {
+    $('flowsBody').innerHTML = state.flows.map(f => flowRow(f, true)).join('');
+    $('flowCountLabel').textContent = `共 ${state.flowTotal} 条记录 · 当前页 ${state.flows.length} 条`;
   } else {
     const groups = groupFlows(state.flows);
     $('flowsBody').innerHTML = groups.map(group => {
@@ -1589,6 +1611,18 @@ function bindEvents() {
   });
   $('flowResetButton').addEventListener('click', resetFlowFilters);
   $('clearFlowsButton').addEventListener('click', clearFlows);
+  const flowGroupingToggle = $('flowGroupingToggle');
+  let flowGroupingEnabled = true;
+  try {
+    const savedGrouping = localStorage.getItem(FLOW_GROUPING_STORAGE_KEY);
+    flowGroupingEnabled = savedGrouping !== '0' && savedGrouping !== 'false';
+  } catch (_) {}
+  state.flowGrouping = flowGroupingEnabled;
+  flowGroupingToggle.checked = flowGroupingEnabled;
+  flowGroupingToggle.addEventListener('change', (event) => {
+    setFlowGrouping(event.target.checked, true);
+    toast(event.target.checked ? '已开启域名分组' : '已关闭域名分组');
+  });
   $('flowGroupsExpandAll').addEventListener('click', () => setAllFlowGroupsExpanded(true));
   $('flowGroupsCollapseAll').addEventListener('click', () => setAllFlowGroupsExpanded(false));
   $('prevPageButton').addEventListener('click', () => {

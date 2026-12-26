@@ -457,6 +457,8 @@ html[data-theme="light"] .brand-mark { color: #ffffff; }
 .data-table.clickable tbody tr { cursor: pointer; }
 .data-table.clickable tbody tr:hover, .data-table tbody tr:hover { background: var(--hover-row); }
 .flow-list-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }
+.flow-grouping-control { display: inline-flex; align-items: center; gap: 7px; padding: 4px 9px; border: 1px solid var(--border); border-radius: 999px; background: var(--bg-soft); cursor: pointer; user-select: none; }
+.flow-grouping-control .muted { font-size: 12px; white-space: nowrap; }
 .flow-group-row { cursor: pointer; outline: none; }
 .flow-group-row td { padding: 0 !important; background: var(--bg-soft); border-bottom: 1px solid var(--border); }
 .flow-group-row:hover td, .flow-group-row:focus-visible td { background: var(--hover-row); }
