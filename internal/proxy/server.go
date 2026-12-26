@@ -841,12 +841,18 @@ func isWebSocketUpgrade(headers http.Header) bool {
 }
 
 func isStreamingResponse(headers http.Header) bool {
-	contentType := strings.ToLower(headers.Get("Content-Type"))
+	contentType := strings.ToLower(strings.TrimSpace(headers.Get("Content-Type")))
 	for _, prefix := range []string{
 		"text/event-stream",
 		"application/x-ndjson",
 		"application/stream+json",
 		"multipart/x-mixed-replace",
+		"video/",
+		"audio/",
+		"application/vnd.apple.mpegurl",
+		"application/x-mpegurl",
+		"application/dash+xml",
+		"application/ogg",
 	} {
 		if strings.HasPrefix(contentType, prefix) {
 			return true
