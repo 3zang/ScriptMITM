@@ -1,13 +1,12 @@
-name: scriptmitm
+version: "3.0"
 
 services:
   scriptmitm:
-    image: ${IMAGE:-scriptmitm:local}
+    image: ${IMAGE:-ghcr.io/3zang/scriptmitm:latest}
     build:
       context: .
       dockerfile: Dockerfile
     container_name: scriptmitm
-    init: true
     cap_add:
       - NET_ADMIN
       - NET_RAW

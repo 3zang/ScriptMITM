@@ -300,6 +300,16 @@ Body 超过 `MAX_BODY_BYTES` 时会截断，并设置 `bodyTruncated`。脚本�
 - **QUIC / HTTP/3**：容器丢弃客户端 UDP 80/443，强制浏览器和 App 回退 TCP。若客户端强制 QUIC，则表现为连接失败。
 - **仅拦截 TCP 80/443**：其他端口按网关转发和 NAT 处理，不做 HTTP 解析。
 - **IPv6 绕过风险**：容器只丢弃实际进入 `eth0` 的 IPv6 流量。如果 iPhone 仍通过路由器 RA 获得 IPv6 默认路由，IPv6 请求会绕过 `192.168.0.200`。真机测试前应关闭 iPhone/路由器的 IPv6，或另外部署 IPv6 透明网关。
+- **nftables NAT 报错 `chain prerouting_nat ... No such file or directory`**：Docker 容器通常没有 `CAP_SYS_MODULE`，宿主机需要先加载 nftables NAT 内核模块：
+  ```bash
+  sudo modprobe nf_tables nf_nat nft_chain_nat nft_nat nf_conntrack
+  docker restart scriptmitm
+  ```
+  如果模块不存在，请在 Debian/Ubuntu 宿主机安装对应内核的 `linux-modules-extra-$(uname -r)` 后重试。
+- **`/proc/sys/...: read-only file system` 警告**：Docker 会以只读方式挂载 `/proc/sys`。Compose 已通过 `sysctls` 设置所需值；新镜像会先读取当前值，值正确时不再尝试写入。可用以下命令确认：
+  ```bash
+  docker exec scriptmitm cat /proc/sys/net/ipv4/ip_forward
+  ```
 - **iPhone 无法上网**：确认 `eno1` 存在且为有线网卡、路由器未开启客户端隔离、`192.168.0.200` 未与其他设备冲突、容器日志无 nftables 警告。
 - **宿主机打不开控制台**：macvlan 子接口默认不能直接和父网卡通信，使用 `sudo ENABLE_HOST_SHIM=1 ./scripts/setup-macvlan.sh`，并确保 `192.168.0.201` 未被占用。
 - **重启后 macvlan 设置丢失**：重新执行 `sudo ./scripts/setup-macvlan.sh`；Docker 网络本身通常会持久化。
@@ -314,4 +324,5 @@ go test ./...
 go vet ./...
 GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o bin/scriptmitmd-linux-amd64 ./cmd/scriptmitmd
 ```
+
 

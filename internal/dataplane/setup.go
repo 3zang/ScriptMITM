@@ -17,7 +17,7 @@ func Setup(cfg config.Config) error {
 	if !cfg.EnableNftables {
 		return nil
 	}
-	if err := writeSysctl("/proc/sys/net/ipv4/ip_forward", "1"); err != nil {
+	if err := ensureSysctl("/proc/sys/net/ipv4/ip_forward", "1"); err != nil {
 		if cfg.StrictNetworkSetup {
 			return fmt.Errorf("enable ip_forward: %w", err)
 		}
@@ -28,7 +28,7 @@ func Setup(cfg config.Config) error {
 		"/proc/sys/net/ipv4/conf/default/send_redirects",
 		"/proc/sys/net/ipv4/conf/" + cfg.LANIface + "/send_redirects",
 	} {
-		if err := writeSysctl(path, "0"); err != nil {
+		if err := ensureSysctl(path, "0"); err != nil {
 			if cfg.StrictNetworkSetup {
 				return fmt.Errorf("disable redirects (%s): %w", path, err)
 			}
@@ -52,7 +52,11 @@ func Setup(cfg config.Config) error {
 	cmd.Stdout = &stderr
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("apply nftables rules: %w: %s", err, strings.TrimSpace(stderr.String()))
+		detail := strings.TrimSpace(stderr.String())
+		if strings.Contains(detail, "chain prerouting_nat") && strings.Contains(detail, "No such file or directory") {
+			detail += "\nhint: load nftables NAT modules on the Docker host: sudo modprobe nf_tables nf_nat nft_chain_nat nft_nat nf_conntrack"
+		}
+		return fmt.Errorf("apply nftables rules: %w: %s", err, detail)
 	}
 	return nil
 }
@@ -64,9 +68,18 @@ func Teardown() {
 	_ = exec.Command("nft", "delete", "table", "inet", tableName).Run()
 }
 
-func writeSysctl(path, value string) error {
+// ensureSysctl accepts a read-only /proc/sys when Docker already applied the
+// value through Compose's sysctls setting.
+func ensureSysctl(path, value string) error {
+	current, readErr := os.ReadFile(path)
+	if readErr == nil && strings.TrimSpace(string(current)) == value {
+		return nil
+	}
 	if err := os.WriteFile(path, []byte(value+"\n"), 0o644); err != nil {
-		return err
+		if readErr == nil {
+			return fmt.Errorf("set %s to %q (currently %q): %w", path, value, strings.TrimSpace(string(current)), err)
+		}
+		return fmt.Errorf("set %s to %q: %w", path, value, err)
 	}
 	return nil
 }

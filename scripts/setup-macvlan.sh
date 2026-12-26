@@ -27,6 +27,27 @@ if ! ip link show "${PARENT_IFACE}" >/dev/null 2>&1; then
   exit 1
 fi
 
+# nftables NAT chains are kernel modules on many hosts. Containers normally
+# lack CAP_SYS_MODULE, so load them from the host before starting the gateway.
+if command -v modprobe >/dev/null 2>&1; then
+  missing_modules=0
+  for module in nf_tables nf_nat nft_chain_nat nft_nat nf_conntrack; do
+    if ! modprobe "${module}" >/dev/null 2>&1; then
+      missing_modules=1
+    fi
+  done
+  if [[ "${missing_modules}" -ne 0 ]]; then
+    echo "Warning: could not load all nftables NAT modules." >&2
+    echo "If the container reports 'chain prerouting_nat ... No such file or directory'," >&2
+    echo "install the host kernel's nftables modules (for example linux-modules-extra-$(uname -r))" >&2
+    echo "and rerun this script." >&2
+  else
+    echo "Host nftables NAT modules are loaded."
+  fi
+else
+  echo "Warning: modprobe not found; ensure the host kernel provides nftables NAT support." >&2
+fi
+
 ip link set "${PARENT_IFACE}" promisc on
 
 if docker network inspect "${NETWORK_NAME}" >/dev/null 2>&1; then
