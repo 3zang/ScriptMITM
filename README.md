@@ -1,6 +1,6 @@
 # ScriptMitm
 
-基于 CVE-2026-114015 畸形叶证书链的透明 HTTPS 网关、流量观测和 JavaScript 请求/响应改写控制台。
+基于 CVE-2026-114015 畸形叶证书链与持久化 Root CA 两种模式的透明 HTTPS 网关、流量观测和 JavaScript 请求/响应改写控制台。
 
 > 仅用于你拥有或已获得明确授权的设备和网络。不要把网关暴露到公网，也不要截获他人流量。
 
@@ -18,7 +18,9 @@ Docker macvlan 容器（192.168.0.200，容器内 eth0）
         ▼
 向真实站点获取并正常校验证书链
         │
-        ├─ 发给 iPhone 的链：
+        ├─ CERT_MODE=rootca（默认）：
+        │  [ScriptMitm Root CA 动态签发的普通叶证书]
+        ├─ CERT_MODE=malformed（兼容旧模式）：
         │  [CVE-2026-114015 畸形叶证书, 真实目标站点叶证书, 真实中间证书...]
         │
         ▼
@@ -30,7 +32,7 @@ JavaScript 请求规则 → 正常 TLS 访问上游 → JavaScript 响应规则 
 - iPhone 只需把 Wi-Fi 的网关/路由器改为 `192.168.0.200`，无需配置 HTTP 代理。
 - 自动识别透明重定向前的目标地址和 HTTPS SNI。
 - 当 HTTPS 连接使用裸 IP（没有域名 SNI）时，保留真实 IP，并从上游证书 CN/SAN 推断、标注域名；控制台顶栏“推断域名”开关可关闭该展示（持久化到 `data/settings.json`），关闭后显示真实 Host/IP，原始证书 CN/SAN 仍可在 Flow 详情查看。
-- 使用畸形叶证书链完成客户端 TLS，同时上游证书始终按系统 CA 正常校验。
+- 默认使用持久化 Root CA 按 SNI 动态签发普通叶证书，解决严格 TLS 客户端拒绝畸形叶证书链导致的“安全连接失败”；上游证书始终按系统 CA 正常校验。保留 `CERT_MODE=malformed` 作为兼容模式。
 - Web 控制台查看所有 Flow、TLS 信息、规则命中、脚本日志、请求/响应头和 Body。
 - 支持按域名、正则、方法、路径和客户端 CIDR 匹配的 JavaScript 规则。
 - 支持请求/响应头与 Body 修改、JSON 改写、直接伪造响应、阻止后续规则。
@@ -41,7 +43,7 @@ JavaScript 请求规则 → 正常 TLS 访问上游 → JavaScript 响应规则 
 
 ```text
 cmd/scriptmitmd/            程序入口
-internal/certchain/         畸形叶证书与真实上游证书链
+internal/certchain/         Root CA、畸形叶证书与真实上游证书链
 internal/config/            环境变量配置
 internal/dataplane/         nftables / iptables、透明重定向目标地址
 internal/proxy/             HTTP/HTTPS 透明代理
@@ -90,6 +92,14 @@ CentOS 7 部署时，把数据面明确设为 iptables，避免启动时尝试�
 ```dotenv
 DATAPLANE=iptables
 ```
+
+证书模式默认使用 Root CA：
+
+```dotenv
+CERT_MODE=rootca
+```
+
+`rootca` 需要每台被拦截设备安装并完全信任控制台提供的 Root CA。只有明确需要旧行为且客户端能接受畸形叶证书链时，才设置为 `CERT_MODE=malformed`。
 
 ### 2. 创建 macvlan 网络
 
@@ -192,23 +202,34 @@ HTTP 代理：关闭
 DNS：192.168.0.1（或保留原来的 DNS）
 ```
 
-iPhone 保留路由器 DNS（`192.168.0.1`）时，DNS 查询本身不会经过透明代理，但后续 HTTP/HTTPS 连接仍会走网关；需要代理 DNS 时把 DNS 改为外部地址，或后续单独增加 DNS 拦截。当前畸形叶证书链方案不需要安装 Root CA，也不需要配置 HTTP 代理。
+iPhone 保留路由器 DNS（`192.168.0.1`）时，DNS 查询本身不会经过透明代理，但后续 HTTP/HTTPS 连接仍会走网关；需要代理 DNS 时把 DNS 改为外部地址，或后续单独增加 DNS 拦截。透明拦截不需要配置 HTTP 代理。
 
 如果修改网关后设备无法联网，优先关闭路由器的 IPv6 / RA。iOS 可能优先通过 IPv6 访问公网，从而绕过只拦截 IPv4 的透明网关。
 
 ### 关于“安装并信任证书”和解密范围
 
-当前项目不是传统的自定义 Root CA MITM。它发给客户端的是 `CVE-2026-114015 畸形叶证书 + 真实目标站点证书链`，项目不生成通用 Root CA，也不提供 iOS `.mobileconfig` 证书下载接口。因此当前没有“安装一次项目证书就能信任所有域名”的现成证书；在 iPhone 只改网关、HTTP 代理保持关闭时，透明拦截不依赖安装项目证书。
+默认 `CERT_MODE=rootca` 会生成并持久化一个项目专属 Root CA，按客户端 ClientHello 中的 SNI 动态签发普通服务器叶证书。Root CA 私钥只保存在 `data/rootca-key.pem`，不会通过 Web 控制台暴露。
 
-即使安装并信任某个自定义 CA，也不能保证解密所有流量。当前透明网关只处理经过 `192.168.0.200` 的 **IPv4 TCP 80/443**：
+在 iPhone 上安装并完全信任 Root CA：
+
+1. 用 Safari 打开控制台 `http://192.168.0.200:8080` 并登录；
+2. 在“概览 → HTTPS 解密证书”点击“下载 iPhone 描述文件”；
+3. 进入 iPhone“设置 → 已下载描述文件”，安装 `ScriptMitm Root CA`；
+4. 进入“设置 → 通用 → 关于本机 → 证书信任设置”，打开 `ScriptMitm Root CA` 的完全信任；
+5. 重新打开之前报 TLS 错误的 App 测试。
+
+Root CA 相关文件位于 `data/rootca-key.pem`、`data/rootca-cert.pem` 和 `data/rootca-cert.der`。删除或重建这些文件会导致所有已安装设备必须重新安装并信任新 CA。控制台提供的是公钥证书和 iOS `.mobileconfig`，不会提供私钥。
+
+`CERT_MODE=malformed` 保留旧的 `CVE-2026-114015 畸形叶证书 + 真实目标站点证书链` 行为，不需要安装 Root CA，但严格 TLS 客户端、独立 TLS 栈或已修复该漏洞的系统可能拒绝连接并显示“安全连接失败”。生产使用建议保持 `CERT_MODE=rootca`。
+
+即使安装并完全信任 Root CA，也不能解密所有流量。当前透明网关只处理经过 `192.168.0.200` 的 **IPv4 TCP 80/443**：
 
 - IPv6 流量如果仍走路由器默认路由，会绕过网关，必须关闭路由器/iPhone 的 IPv6 或另建 IPv6 透明网关；
 - UDP 80/443（QUIC/HTTP/3）当前被丢弃以强制回退 TCP；
 - 非 80/443 端口、非 HTTP/TLS 协议和 DNS 查询本身不在解析范围内；
 - Certificate Pinning、ECH、TLS 握手失败或上游不可达时无法正常解密，默认按配置透传；
+- 裸 IP/无域名 SNI、部分系统守护进程和支付/安全类 App 可能绕过或拒绝 MITM；
 - 透明拦截还要求客户端流量确实经过容器网关，且容器数据面和上游 NAT 正常。
-
-如果以后要改成传统 Root CA MITM 模式，需要另外实现 Root CA 生成与持久化、按域名动态签发叶证书、iOS `.mobileconfig` 描述文件、证书下载接口，以及 iPhone“设置 → 通用 → 关于本机 → 证书信任设置”的完全信任流程；当前版本尚未实现。
 
 ### 5. 构建和推送镜像
 
@@ -352,6 +373,7 @@ Body 超过 `MAX_BODY_BYTES` 时会截断，并设置 `bodyTruncated`。脚本�
 | `COOKIE_SECURE` | `false` | 控制台启用 HTTPS 反向代理后设为 `true` |
 | `ENABLE_NFTABLES` | `true` | 兼容旧配置；为 `true` 时启用透明网关数据面，实际后端由 `DATAPLANE` 决定 |
 | `DATAPLANE` | `auto` | 数据面后端：`auto`、`nftables` 或 `iptables`；CentOS 7 使用 `iptables` |
+| `CERT_MODE` | `rootca` | HTTPS 证书模式：`rootca` 使用持久化 Root CA 动态签发普通叶证书，`malformed` 使用旧畸形叶证书链 |
 | `STRICT_NETWORK_SETUP` | `false` | 网络初始化失败时是否拒绝启动 |
 | `PASSTHROUGH_ON_FAILURE` | `true` | 上游证书获取或 MITM 失败时透传 |
 | `MITM_BYPASS_DOMAINS` | 内置 Apple 系统服务列表 | 始终透传的域名，逗号分隔；留空使用内置 Apple 列表，`none` 禁用，`*` 全部透传 |
@@ -365,7 +387,8 @@ Body 超过 `MAX_BODY_BYTES` 时会截断，并设置 `bodyTruncated`。脚本�
 ## 已知限制与排查
 
 - **证书固定（Certificate Pinning）App**：无法通过 MITM 解密；默认会回退为 TCP 透传，Flow 中会标记 passthrough。
-- **不接受畸形证书链的 App**：部分 App 使用独立 TLS 栈、系统已修复 CVE-2026-114015 或启用证书固定，会拒绝畸形叶证书链并显示“安全连接失败”。首次握手失败后会按客户端和域名缓存并自动透传；可用 `MITM_BYPASS_DOMAINS` 预先排除这些域名，设为 `*` 可完全关闭 MITM。
+- **App 提示 TLS / 安全连接失败**：确认 `.env` 使用 `CERT_MODE=rootca`，并在每台客户端安装、完全信任控制台提供的 Root CA。`CERT_MODE=malformed` 会继续使用畸形叶证书链，严格 TLS 客户端可能拒绝；可用 `MITM_BYPASS_DOMAINS` 排除特定域名，设为 `*` 可完全关闭 MITM。
+- **安装 Root CA 后仍有个别 App 失败**：可能是 Certificate Pinning、QUIC/HTTP3、ECH、证书透明度策略或 App 自带的网络栈校验；这些流量无法保证解密，失败后默认按配置透传。
 - **QUIC / HTTP/3**：容器丢弃客户端 UDP 80/443，强制浏览器和 App 回退 TCP。若客户端强制 QUIC，则表现为连接失败。
 - **仅拦截 TCP 80/443**：其他端口按网关转发和 NAT 处理，不做 HTTP 解析。
 - **IPv6 绕过风险**：容器只丢弃实际进入 `eth0` 的 IPv6 流量。如果 iPhone 仍通过路由器 RA 获得 IPv6 默认路由，IPv6 请求会绕过 `192.168.0.200`。真机测试前应关闭 iPhone/路由器的 IPv6，或另外部署 IPv6 透明网关。
@@ -389,7 +412,7 @@ Body 超过 `MAX_BODY_BYTES` 时会截断，并设置 `bodyTruncated`。脚本�
 - **宿主机打不开控制台**：macvlan 子接口默认不能直接和父网卡通信，使用 `sudo ENABLE_HOST_SHIM=1 ./scripts/setup-macvlan.sh`，并确保 `192.168.0.201` 未被占用。
 - **重启后 macvlan 设置丢失**：重新执行 `sudo ./scripts/setup-macvlan.sh`；Docker 网络本身通常会持久化。
 - **控制台只支持明文 HTTP**：不要在公网开放 8080；跨网访问请放在受控 VPN 或 HTTPS 反向代理后。
-- **数据安全**：`data/attacker-key.pem` 是攻击者私钥，`data/admin-password` 是管理员密码，`data/session-secret` 是会话密钥，均应限制访问权限并备份到可信位置。
+- **数据安全**：`data/rootca-key.pem` 是 Root CA 私钥，`data/attacker-key.pem` 是畸形叶证书私钥，`data/admin-password` 是管理员密码，`data/session-secret` 是会话密钥，均应限制访问权限并备份到可信位置；不要把它们提交到 Git 或发送到聊天中。
 
 ## 开发检查
 

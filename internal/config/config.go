@@ -42,6 +42,7 @@ type Config struct {
 	InterceptClients       []string
 	EnableNftables         bool
 	Dataplane              string
+	CertMode               string
 	StrictNetworkSetup     bool
 	PassthroughOnFailure   bool
 	PassthroughTTL         time.Duration
@@ -73,6 +74,7 @@ func Load() (Config, error) {
 		GatewayIP:              env("LAN_GATEWAY", "192.168.0.1"),
 		EnableNftables:         envBool("ENABLE_NFTABLES", true),
 		Dataplane:              strings.ToLower(strings.TrimSpace(env("DATAPLANE", "auto"))),
+		CertMode:               strings.ToLower(strings.TrimSpace(env("CERT_MODE", "rootca"))),
 		StrictNetworkSetup:     envBool("STRICT_NETWORK_SETUP", false),
 		PassthroughOnFailure:   envBool("PASSTHROUGH_ON_FAILURE", true),
 		PassthroughTTL:         envDuration("PASSTHROUGH_TTL", 30*time.Minute),
@@ -94,6 +96,9 @@ func Load() (Config, error) {
 
 	if c.Dataplane == "" {
 		c.Dataplane = "auto"
+	}
+	if c.CertMode == "" {
+		c.CertMode = "rootca"
 	}
 	if c.MaxBodyBytes <= 0 {
 		return c, fmt.Errorf("MAX_BODY_BYTES must be positive")
@@ -138,6 +143,11 @@ func Load() (Config, error) {
 	case "auto", "nftables", "iptables":
 	default:
 		return c, fmt.Errorf("DATAPLANE must be auto, nftables, or iptables; got %q", c.Dataplane)
+	}
+	switch c.CertMode {
+	case "rootca", "malformed":
+	default:
+		return c, fmt.Errorf("CERT_MODE must be rootca or malformed; got %q", c.CertMode)
 	}
 
 	if err := os.MkdirAll(c.DataDir, 0o700); err != nil {

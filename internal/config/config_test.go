@@ -63,3 +63,42 @@ func TestLoadMITMBypassDomainsCustom(t *testing.T) {
 		t.Fatalf("custom bypass list = %#v, want %#v", got, want)
 	}
 }
+
+func setMinimalConfigLoadEnv(t *testing.T) {
+	t.Helper()
+	t.Setenv("DATA_DIR", t.TempDir())
+	t.Setenv("ADMIN_PASSWORD", "test-password")
+	t.Setenv("SESSION_SECRET", "test-session-secret-0123456789abcdef")
+}
+
+func TestLoadCertModeDefaultRootCA(t *testing.T) {
+	unsetEnvForTest(t, "CERT_MODE")
+	setMinimalConfigLoadEnv(t)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.CertMode != "rootca" {
+		t.Fatalf("CertMode = %q, want rootca", cfg.CertMode)
+	}
+}
+
+func TestLoadCertModeMalformedNormalizesValue(t *testing.T) {
+	t.Setenv("CERT_MODE", "  MALFORMED  ")
+	setMinimalConfigLoadEnv(t)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.CertMode != "malformed" {
+		t.Fatalf("CertMode = %q, want malformed", cfg.CertMode)
+	}
+}
+
+func TestLoadCertModeRejectsUnknownValue(t *testing.T) {
+	t.Setenv("CERT_MODE", "legacy")
+	setMinimalConfigLoadEnv(t)
+	if _, err := Load(); err == nil {
+		t.Fatal("Load succeeded with an unsupported CERT_MODE")
+	}
+}

@@ -523,12 +523,51 @@ async function loadStatus() {
     ['控制台账号', data.adminUser],
     ['Web 监听', network.webListen],
   ]);
+
+  const certMode = data.certMode || 'rootca';
+  const certBadge = $('certModeBadge');
+  const certActions = $('certificateActions');
+  if (certMode === 'rootca') {
+    certBadge.textContent = 'Root CA 模式';
+    certBadge.className = 'badge good';
+    $('certModeDescription').textContent = '按 SNI 动态签发普通叶证书；iPhone 安装并完全信任 Root CA 后可正常解密普通 HTTPS。';
+    $('certificateInfo').innerHTML = infoItems([
+      ['证书模式', 'Root CA 动态签发'],
+      ['CA 名称', data.caSubject || '-'],
+      ['SHA-256 指纹', data.caFingerprint || '-'],
+      ['生效时间', formatDateTime(data.caNotBefore)],
+      ['到期时间', formatDateTime(data.caNotAfter)],
+      ['上游证书校验', '强制校验'],
+    ]);
+    certActions.classList.toggle('hidden', !data.caFingerprint);
+  } else {
+    certBadge.textContent = '畸形叶证书';
+    certBadge.className = 'badge warn';
+    $('certModeDescription').textContent = '当前使用 CVE-2026-114015 畸形叶证书链，无需安装 Root CA；严格 TLS 客户端可能拒绝连接。';
+    $('certificateInfo').innerHTML = infoItems([
+      ['证书模式', '畸形叶证书链'],
+      ['上游证书校验', '强制校验'],
+      ['客户端兼容性', '部分 App 会提示 TLS / 安全连接失败'],
+      ['建议', '切换 CERT_MODE=rootca 并安装 Root CA'],
+    ]);
+    certActions.classList.add('hidden');
+  }
 }
 
 function infoItems(items) {
   return items.map(([label, value]) =>
     `<div><dt>${esc(label)}</dt><dd>${esc(value == null || value === '' ? '-' : value)}</dd></div>`
   ).join('');
+}
+
+function formatDateTime(value) {
+  if (!value) return '-';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return String(value);
+  return date.toLocaleString('zh-CN', {
+    year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', hour12: false,
+  });
 }
 
 function formatUptime(seconds) {

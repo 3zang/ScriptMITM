@@ -142,6 +142,22 @@
           </article>
         </div>
 
+        <article class="panel certificate-panel">
+          <div class="panel-head">
+            <div>
+              <h2>HTTPS 解密证书</h2>
+              <p id="certModeDescription" class="muted">正在读取证书模式…</p>
+            </div>
+            <span id="certModeBadge" class="badge neutral">读取中</span>
+          </div>
+          <dl id="certificateInfo" class="info-grid"></dl>
+          <div id="certificateActions" class="certificate-actions hidden">
+            <a class="btn primary" href="/api/ca/mobileconfig">下载 iPhone 描述文件</a>
+            <a class="btn ghost" href="/api/ca/cert">下载 Root CA 证书</a>
+            <span class="muted">安装后需在“设置 → 通用 → 关于本机 → 证书信任设置”中开启完全信任。</span>
+          </div>
+        </article>
+
         <article class="panel">
           <div class="panel-head">
             <div>

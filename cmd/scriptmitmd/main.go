@@ -34,11 +34,28 @@ func run() error {
 		return fmt.Errorf("load config: %w", err)
 	}
 
-	identity, err := certchain.LoadOrCreate(cfg.DataDir)
-	if err != nil {
-		return fmt.Errorf("load attacker identity: %w", err)
+	var (
+		identity *certchain.Identity
+		rootCA   *certchain.RootCA
+	)
+	switch cfg.CertMode {
+	case certchain.ModeRootCA:
+		rootCA, err = certchain.LoadOrCreateRootCA(cfg.DataDir)
+		if err != nil {
+			return fmt.Errorf("load root CA: %w", err)
+		}
+	case certchain.ModeMalformed:
+		identity, err = certchain.LoadOrCreate(cfg.DataDir)
+		if err != nil {
+			return fmt.Errorf("load attacker identity: %w", err)
+		}
+	default:
+		return fmt.Errorf("unsupported certificate mode %q", cfg.CertMode)
 	}
-	certProvider := certchain.NewProvider(identity)
+	certProvider, err := certchain.NewProvider(identity, rootCA, cfg.CertMode)
+	if err != nil {
+		return fmt.Errorf("initialize certificate provider: %w", err)
+	}
 
 	flowStore, err := flow.NewStore(cfg.DataDir, cfg.FlowLimit)
 	if err != nil {
@@ -64,7 +81,7 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("create proxy: %w", err)
 	}
-	webServer := web.New(cfg, flowStore, hub, ruleStore, ruleEngine)
+	webServer := web.New(cfg, flowStore, hub, ruleStore, ruleEngine, certProvider)
 
 	webHost := cfg.ContainerIP
 	if webHost == "" {
@@ -79,6 +96,10 @@ func run() error {
 	}
 	log.Printf("Intercept clients: %s", strings.Join(cfg.InterceptClients, ", "))
 	log.Printf("Transparent gateway: iface=%s ip=%s subnet=%s gateway=%s", cfg.LANIface, cfg.ContainerIP, cfg.LANSubnet, cfg.GatewayIP)
+	log.Printf("Certificate mode: %s", certProvider.Mode())
+	if rootCA != nil {
+		log.Printf("Root CA: %s (SHA-256 %s)", rootCA.Cert.Subject.String(), rootCA.FingerprintSHA256())
+	}
 	log.Printf("Upstream certificate verification: enabled; passthrough on failure: %v", cfg.PassthroughOnFailure)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

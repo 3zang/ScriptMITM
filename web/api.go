@@ -28,6 +28,21 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
+	certMode := ""
+	if s.certs != nil {
+		certMode = s.certs.Mode()
+	}
+	caSubject := ""
+	caFingerprint := ""
+	var caNotBefore any
+	var caNotAfter any
+	if ca := s.rootCA(); ca != nil {
+		info := ca.Info()
+		caSubject = info.Subject
+		caFingerprint = info.FingerprintSHA256
+		caNotBefore = info.NotBefore
+		caNotAfter = info.NotAfter
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"version":         s.cfg.Version,
 		"uptimeSeconds":   int(time.Since(s.started).Seconds()),
@@ -37,6 +52,11 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"deviceCount":     len(s.store.Devices()),
 		"wsClients":       s.hub.Count(),
 		"adminUser":       s.cfg.AdminUser,
+		"certMode":        certMode,
+		"caSubject":       caSubject,
+		"caFingerprint":   caFingerprint,
+		"caNotBefore":     caNotBefore,
+		"caNotAfter":      caNotAfter,
 		"settings":        s.settings.Get(),
 		"maxBodyBytes":    s.cfg.MaxBodyBytes,
 		"maxDecompressed": s.cfg.MaxDecompressedBytes,

@@ -103,3 +103,131 @@ func TestCertificateForHostReturnsOriginInfoOnSuccess(t *testing.T) {
 		t.Fatalf("origin info = %#v, want CN example.com with no extra SAN", info)
 	}
 }
+
+func TestNewProviderValidatesCertificateMode(t *testing.T) {
+	rootCA := &RootCA{}
+	identity := &Identity{}
+	tests := []struct {
+		name     string
+		identity *Identity
+		rootCA   *RootCA
+		mode     string
+		wantMode string
+		wantErr  bool
+	}{
+		{name: "default rootca", rootCA: rootCA, wantMode: ModeRootCA},
+		{name: "default malformed", identity: identity, wantMode: ModeMalformed},
+		{name: "explicit rootca", rootCA: rootCA, mode: ModeRootCA, wantMode: ModeRootCA},
+		{name: "explicit malformed", identity: identity, mode: ModeMalformed, wantMode: ModeMalformed},
+		{name: "rootca missing ca", identity: identity, mode: ModeRootCA, wantErr: true},
+		{name: "malformed missing identity", rootCA: rootCA, mode: ModeMalformed, wantErr: true},
+		{name: "unsupported", rootCA: rootCA, identity: identity, mode: "legacy", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p, err := NewProvider(tt.identity, tt.rootCA, tt.mode)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatal("NewProvider succeeded, want error")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("NewProvider: %v", err)
+			}
+			if got := p.Mode(); got != tt.wantMode {
+				t.Fatalf("Mode() = %q, want %q", got, tt.wantMode)
+			}
+		})
+	}
+}
+
+func TestRootCAModeReturnsNormalLeafCertificate(t *testing.T) {
+	ca, err := GenerateRootCA()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := NewProvider(nil, ca, ModeRootCA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.verify = false
+	originDER := testOriginLeaf(t, "app.example.com", []string{"app.example.com"})
+	p.fetch = func(context.Context, string, int) ([][]byte, error) {
+		return [][]byte{originDER}, nil
+	}
+
+	cert, count, info, err := p.CertificateForHost(context.Background(), "app.example.com", 443)
+	if err != nil {
+		t.Fatalf("CertificateForHost: %v", err)
+	}
+	if cert == nil || count != 1 {
+		t.Fatalf("cert = %v, count = %d, want certificate and one origin cert", cert, count)
+	}
+	if info.CommonName != "app.example.com" {
+		t.Fatalf("origin CommonName = %q, want app.example.com", info.CommonName)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(ca.Cert)
+	if _, err := cert.Leaf.Verify(x509.VerifyOptions{
+		DNSName:   "app.example.com",
+		Roots:     roots,
+		KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}); err != nil {
+		t.Fatalf("issued certificate did not verify against root CA: %v", err)
+	}
+}
+
+func TestRootCAModeStillRejectsInvalidOriginChain(t *testing.T) {
+	ca, err := GenerateRootCA()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := NewProvider(nil, ca, ModeRootCA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	originDER := testOriginLeaf(t, "untrusted.example.com", []string{"untrusted.example.com"})
+	p.fetch = func(context.Context, string, int) ([][]byte, error) {
+		return [][]byte{originDER}, nil
+	}
+
+	cert, count, info, err := p.CertificateForHost(context.Background(), "untrusted.example.com", 443)
+	if err == nil {
+		t.Fatal("CertificateForHost succeeded with an untrusted origin chain")
+	}
+	if cert != nil {
+		t.Fatal("CertificateForHost returned a leaf after origin verification failure")
+	}
+	if count != 1 || info.CommonName != "untrusted.example.com" {
+		t.Fatalf("origin metadata = count %d, %#v", count, info)
+	}
+}
+
+func TestMalformedModePreservesLegacyChain(t *testing.T) {
+	malformed := []byte{0x30, 0x00}
+	identity := &Identity{MalformedLeafDER: malformed}
+	p, err := NewProvider(identity, nil, ModeMalformed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.verify = false
+	originDER := testOriginLeaf(t, "legacy.example.com", []string{"legacy.example.com"})
+	p.fetch = func(context.Context, string, int) ([][]byte, error) {
+		return [][]byte{originDER}, nil
+	}
+
+	cert, count, _, err := p.CertificateForHost(context.Background(), "legacy.example.com", 443)
+	if err != nil {
+		t.Fatalf("CertificateForHost: %v", err)
+	}
+	if cert == nil || count != 1 {
+		t.Fatalf("cert = %v, count = %d, want certificate and one origin cert", cert, count)
+	}
+	if len(cert.Certificate) != 2 {
+		t.Fatalf("legacy chain length = %d, want 2", len(cert.Certificate))
+	}
+	if !reflect.DeepEqual(cert.Certificate[0], malformed) {
+		t.Fatalf("legacy chain first certificate = %x, want %x", cert.Certificate[0], malformed)
+	}
+}

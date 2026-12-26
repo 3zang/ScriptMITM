@@ -14,8 +14,13 @@ import (
 )
 
 const (
-	defaultChainTTL = 10 * time.Minute
-	defaultChainMax = 1024
+	ModeRootCA    = "rootca"
+	ModeMalformed = "malformed"
+
+	defaultChainTTL    = 10 * time.Minute
+	defaultChainMax    = 1024
+	defaultLeafMax     = 2048
+	defaultLeafRefresh = 24 * time.Hour
 )
 
 type OriginInfo struct {
@@ -37,10 +42,18 @@ type originCall struct {
 	err   error
 }
 
-// Provider fetches and caches the genuine certificate chain for each origin and
-// prepends the malformed CVE-2026-114015 leaf when serving a client.
+type leafEntry struct {
+	cert    *tls.Certificate
+	expires time.Time
+}
+
+// Provider fetches and caches the genuine certificate chain for each origin
+// and serves either a normal Root CA leaf certificate or the CVE-2026-114015
+// malformed certificate chain, depending on the configured mode.
 type Provider struct {
 	identity *Identity
+	rootCA   *RootCA
+	mode     string
 	fetch    func(context.Context, string, int) ([][]byte, error)
 	verify   bool
 
@@ -49,25 +62,79 @@ type Provider struct {
 	inflight map[string]*originCall
 	ttl      time.Duration
 	max      int
+
+	leafMu sync.Mutex
+	leaves map[string]*leafEntry
 }
 
-func NewProvider(identity *Identity) *Provider {
+func NewProvider(identity *Identity, rootCA *RootCA, mode string) (*Provider, error) {
+	mode = strings.ToLower(strings.TrimSpace(mode))
+	if mode == "" {
+		if rootCA != nil {
+			mode = ModeRootCA
+		} else {
+			mode = ModeMalformed
+		}
+	}
+	switch mode {
+	case ModeRootCA:
+		if rootCA == nil {
+			return nil, errors.New("rootca certificate mode requires a root CA")
+		}
+	case ModeMalformed:
+		if identity == nil {
+			return nil, errors.New("malformed certificate mode requires an attacker identity")
+		}
+	default:
+		return nil, fmt.Errorf("unsupported certificate mode %q", mode)
+	}
 	return &Provider{
 		identity: identity,
+		rootCA:   rootCA,
+		mode:     mode,
 		fetch:    FetchOriginChain,
 		verify:   true,
 		cache:    make(map[string]*originEntry),
 		inflight: make(map[string]*originCall),
+		leaves:   make(map[string]*leafEntry),
 		ttl:      defaultChainTTL,
 		max:      defaultChainMax,
-	}
+	}, nil
 }
 
-func (p *Provider) Identity() *Identity { return p.identity }
+func (p *Provider) Mode() string {
+	if p == nil {
+		return ""
+	}
+	if p.mode != "" {
+		return p.mode
+	}
+	if p.rootCA != nil {
+		return ModeRootCA
+	}
+	return ModeMalformed
+}
+
+func (p *Provider) RootCA() *RootCA {
+	if p == nil {
+		return nil
+	}
+	return p.rootCA
+}
+
+func (p *Provider) Identity() *Identity {
+	if p == nil {
+		return nil
+	}
+	return p.identity
+}
 
 func (p *Provider) CertificateForOrigin(origin [][]byte) (*tls.Certificate, error) {
 	if p == nil || p.identity == nil {
-		return nil, errors.New("certificate provider is not initialized")
+		return nil, errors.New("malformed certificate provider is not initialized")
+	}
+	if p.Mode() == ModeRootCA {
+		return nil, errors.New("CertificateForOrigin is only available in malformed mode")
 	}
 	if len(origin) == 0 {
 		return nil, errors.New("origin certificate chain is empty")
@@ -99,11 +166,58 @@ func (p *Provider) CertificateForHost(ctx context.Context, host string, port int
 	if err != nil {
 		return nil, len(origin), info, err
 	}
-	cert, err := p.CertificateForOrigin(origin)
+	var cert *tls.Certificate
+	if p.Mode() == ModeRootCA {
+		cert, err = p.leafForHost(host)
+	} else {
+		cert, err = p.CertificateForOrigin(origin)
+	}
 	if err != nil {
 		return nil, len(origin), info, err
 	}
 	return cert, len(origin), info, nil
+}
+
+func (p *Provider) leafForHost(host string) (*tls.Certificate, error) {
+	if p == nil || p.rootCA == nil {
+		return nil, errors.New("root CA is not initialized")
+	}
+	key := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if key == "" {
+		return nil, errors.New("empty leaf certificate host")
+	}
+	now := time.Now()
+	p.leafMu.Lock()
+	defer p.leafMu.Unlock()
+	if p.leaves == nil {
+		p.leaves = make(map[string]*leafEntry)
+	}
+	if entry := p.leaves[key]; entry != nil && entry.cert != nil && entry.expires.Sub(now) > defaultLeafRefresh {
+		return entry.cert, nil
+	}
+	cert, err := p.rootCA.IssueLeaf(key)
+	if err != nil {
+		return nil, err
+	}
+	if len(p.leaves) >= defaultLeafMax {
+		for cacheKey, entry := range p.leaves {
+			if !entry.expires.After(now) {
+				delete(p.leaves, cacheKey)
+			}
+		}
+		if len(p.leaves) >= defaultLeafMax {
+			for cacheKey := range p.leaves {
+				delete(p.leaves, cacheKey)
+				break
+			}
+		}
+	}
+	expires := now.Add(leafCertificateTTL)
+	if cert.Leaf != nil && !cert.Leaf.NotAfter.IsZero() {
+		expires = cert.Leaf.NotAfter
+	}
+	p.leaves[key] = &leafEntry{cert: cert, expires: expires}
+	return cert, nil
 }
 
 func (p *Provider) originChain(ctx context.Context, host string, port int) ([][]byte, OriginInfo, error) {
