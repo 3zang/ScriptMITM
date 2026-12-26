@@ -8,6 +8,7 @@ const state = {
   flowTotal: 0,
   flowLimit: 50,
   flowOffset: 0,
+  flowGroupExpanded: {},
   recentFlows: [],
   devices: [],
   rules: [],
@@ -321,6 +322,35 @@ function originDomain(flow) {
     names.find(domainLike) || names.find(name => !name.includes('*')) || names[0] || '';
 }
 
+function flowDomain(flow) {
+  const inferred = originDomain(flow);
+  const host = String((flow && flow.host) || '').trim().replace(/\.$/, '');
+  return inferred || host || '未知主机';
+}
+
+function groupFlows(flows) {
+  const groups = [];
+  const byKey = new Map();
+  (flows || []).forEach(flow => {
+    const domain = flowDomain(flow);
+    const key = 'g:' + domain.toLowerCase();
+    let group = byKey.get(key);
+    if (!group) {
+      group = {
+        key,
+        domain,
+        inferred: false,
+        flows: [],
+      };
+      byKey.set(key, group);
+      groups.push(group);
+    }
+    if (originDomain(flow)) group.inferred = true;
+    group.flows.push(flow);
+  });
+  return groups;
+}
+
 function applySettings(data, options) {
   state.settings = Object.assign({inferDomain: true}, state.settings || {}, data || {});
   const toggle = $('inferDomainToggle');
@@ -380,19 +410,51 @@ function flagsHtml(flow) {
   return parts.join(' ');
 }
 
-function flowRow(flow, includeRuleHits) {
+function flowGroupRow(group, columnCount) {
+  const expanded = !!state.flowGroupExpanded[group.key];
+  const latest = group.flows[0] || {};
+  const clients = new Set(group.flows.map(f => f.clientIp).filter(Boolean));
+  const errorCount = group.flows.filter(f => f.error).length;
+  const ruleCount = group.flows.filter(f => f.ruleHits && f.ruleHits.length).length;
+  const passthroughCount = group.flows.filter(f => f.passthrough).length;
+  const badges = [];
+  if (errorCount) badges.push(`<span class="badge bad">错误 ${errorCount}</span>`);
+  if (ruleCount) badges.push(`<span class="badge info">规则 ${ruleCount}</span>`);
+  if (passthroughCount) badges.push(`<span class="badge warn">透传 ${passthroughCount}</span>`);
+  const clientLabel = clients.size === 1
+    ? [...clients][0]
+    : (clients.size > 1 ? `${clients.size} 台设备` : '');
+  const meta = [`最近 ${fmtShortTime(latest.timestamp)}`, clientLabel].filter(Boolean).join(' · ');
+  return `<tr class="flow-group-row ${expanded ? 'expanded' : ''}" data-flow-group="${esc(group.key)}" tabindex="0" role="button" aria-expanded="${expanded}">
+    <td colspan="${columnCount}">
+      <div class="flow-group-content">
+        <span class="flow-group-chevron" aria-hidden="true">${expanded ? '▾' : '▸'}</span>
+        <span class="flow-group-domain">${esc(group.domain)}</span>
+        <span class="flow-group-count">${group.flows.length}</span>
+        ${group.inferred ? '<span class="badge neutral">证书推断</span>' : ''}
+        ${badges.join(' ')}
+        <span class="flow-group-meta">${esc(meta)}</span>
+      </div>
+    </td>
+  </tr>`;
+}
+
+function flowRow(flow, includeRuleHits, grouped) {
   const path = (flow.path || '/') + (flow.url && flow.url.includes('?') && !flow.path.includes('?') ? '?' + flow.url.split('?')[1] : '');
   const inferred = originDomain(flow);
   const hostTitle = inferred || flow.host || '—';
   const hostOrigin = inferred ? `<div class="host-origin">${esc(flow.host || '')} · 证书推断</div>` : '';
+  const hostCell = grouped
+    ? `<td class="host-cell"><div class="path-name grouped-path">${esc(truncate(path, 140))}</div>${hostOrigin}</td>`
+    : `<td class="host-cell"><div class="host-name ${inferred ? 'inferred' : ''}">${esc(hostTitle)}</div>${hostOrigin}<div class="path-name">${esc(truncate(path, 120))}</div></td>`;
   const ruleCell = includeRuleHits
     ? `<td>${flow.ruleHits && flow.ruleHits.length ? esc(flow.ruleHits.map(h => h.ruleName).join(', ')) : '<span class="muted">—</span>'}</td>`
     : '';
-  return `<tr data-flow-id="${esc(flow.id)}" class="flow-row">
+  return `<tr data-flow-id="${esc(flow.id)}" class="flow-row${grouped ? ' flow-child-row' : ''}">
     <td class="time-cell">${esc(fmtShortTime(flow.timestamp))}</td>
     <td class="mono">${esc(flow.clientIp || '—')}</td>
     <td>${methodBadge(flow.method)}</td>
-    <td class="host-cell"><div class="host-name ${inferred ? 'inferred' : ''}">${esc(hostTitle)}</div>${hostOrigin}<div class="path-name">${esc(truncate(path, 120))}</div></td>
+    ${hostCell}
     <td>${statusBadge(flow.status)}</td>
     <td class="nowrap">${esc(fmtDuration(flow.durationMs))}</td>
     ${ruleCell}
@@ -618,11 +680,31 @@ async function loadFlows() {
   }
 }
 
+function setAllFlowGroupsExpanded(expanded) {
+  groupFlows(state.flows).forEach(group => {
+    state.flowGroupExpanded[group.key] = !!expanded;
+  });
+  renderFlows();
+}
+
+function toggleFlowGroup(key) {
+  state.flowGroupExpanded[key] = !state.flowGroupExpanded[key];
+  renderFlows();
+}
+
 function renderFlows() {
-  $('flowsBody').innerHTML = state.flows.length
-    ? state.flows.map(f => flowRow(f, true)).join('')
-    : '<tr><td colspan="8" class="empty-cell">没有符合筛选条件的请求</td></tr>';
-  $('flowCountLabel').textContent = `共 ${state.flowTotal} 条记录`;
+  if (!state.flows.length) {
+    $('flowsBody').innerHTML = '<tr><td colspan="8" class="empty-cell">没有符合筛选条件的请求</td></tr>';
+    $('flowCountLabel').textContent = `共 ${state.flowTotal} 条记录`;
+  } else {
+    const groups = groupFlows(state.flows);
+    $('flowsBody').innerHTML = groups.map(group => {
+      const expanded = !!state.flowGroupExpanded[group.key];
+      const rows = expanded ? group.flows.map(f => flowRow(f, true, true)).join('') : '';
+      return flowGroupRow(group, 8) + rows;
+    }).join('');
+    $('flowCountLabel').textContent = `共 ${state.flowTotal} 条记录 · 当前页 ${groups.length} 个域名分组`;
+  }
   const pages = Math.max(1, Math.ceil(state.flowTotal / state.flowLimit));
   const page = Math.floor(state.flowOffset / state.flowLimit) + 1;
   $('pageInfo').textContent = `第 ${page} / ${pages} 页`;
@@ -648,6 +730,7 @@ async function clearFlows() {
     state.recentFlows = [];
     state.flowTotal = 0;
     state.flowOffset = 0;
+    state.flowGroupExpanded = {};
     renderFlows();
     $('recentFlowsBody').innerHTML = '<tr><td colspan="7" class="empty-cell">还没有捕获到请求。</td></tr>';
     await loadStatus();
@@ -1412,6 +1495,7 @@ function handleRealtimeEvent(type, data) {
     state.recentFlows = [];
     state.flowTotal = 0;
     state.flowOffset = 0;
+    state.flowGroupExpanded = {};
     if (state.view === 'flows') renderFlows();
     if (state.view === 'overview') {
       $('recentFlowsBody').innerHTML = '<tr><td colspan="7" class="empty-cell">还没有捕获到请求。</td></tr>';
@@ -1505,6 +1589,8 @@ function bindEvents() {
   });
   $('flowResetButton').addEventListener('click', resetFlowFilters);
   $('clearFlowsButton').addEventListener('click', clearFlows);
+  $('flowGroupsExpandAll').addEventListener('click', () => setAllFlowGroupsExpanded(true));
+  $('flowGroupsCollapseAll').addEventListener('click', () => setAllFlowGroupsExpanded(false));
   $('prevPageButton').addEventListener('click', () => {
     state.flowOffset = Math.max(0, state.flowOffset - state.flowLimit);
     loadFlows().catch(err => toast(err.message, 'error'));
@@ -1520,8 +1606,20 @@ function bindEvents() {
     const row = event.target.closest('tr[data-flow-id]');
     if (row) openFlow(row.dataset.flowId);
   };
+  const toggleFlowGroupFromEvent = (event) => {
+    const groupRow = event.target.closest('tr[data-flow-group]');
+    if (!groupRow) return false;
+    toggleFlowGroup(groupRow.dataset.flowGroup);
+    return true;
+  };
   $('recentFlowsBody').addEventListener('click', openFlowFromEvent);
-  $('flowsBody').addEventListener('click', openFlowFromEvent);
+  $('flowsBody').addEventListener('click', (event) => {
+    if (!toggleFlowGroupFromEvent(event)) openFlowFromEvent(event);
+  });
+  $('flowsBody').addEventListener('keydown', (event) => {
+    if (event.key !== 'Enter' && event.key !== ' ') return;
+    if (toggleFlowGroupFromEvent(event)) event.preventDefault();
+  });
 
   $('drawerClose').addEventListener('click', closeDrawer);
   $('drawerOverlay').addEventListener('click', (event) => {
