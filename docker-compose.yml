@@ -1,0 +1,51 @@
+name: scriptmitm
+
+services:
+  scriptmitm:
+    image: ${IMAGE:-scriptmitm:local}
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: scriptmitm
+    init: true
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    sysctls:
+      net.ipv4.ip_forward: "1"
+      net.ipv4.conf.all.send_redirects: "0"
+      net.ipv4.conf.default.send_redirects: "0"
+      net.ipv4.conf.eth0.send_redirects: "0"
+    environment:
+      LAN_IFACE: eth0
+      LAN_SUBNET: ${LAN_SUBNET:-192.168.0.0/24}
+      LAN_GATEWAY: ${LAN_GATEWAY:-192.168.0.1}
+      CONTAINER_IP: ${CONTAINER_IP:-192.168.0.200}
+      INTERCEPT_CLIENTS: ${INTERCEPT_CLIENTS:-192.168.0.0/24}
+      DATA_DIR: /data
+      WEB_LISTEN: ${WEB_LISTEN:-0.0.0.0:8080}
+      HTTP_LISTEN: ${HTTP_LISTEN:-0.0.0.0:15080}
+      HTTPS_LISTEN: ${HTTPS_LISTEN:-0.0.0.0:15443}
+      ENABLE_NFTABLES: ${ENABLE_NFTABLES:-true}
+      STRICT_NETWORK_SETUP: ${STRICT_NETWORK_SETUP:-false}
+      PASSTHROUGH_ON_FAILURE: ${PASSTHROUGH_ON_FAILURE:-true}
+      ADMIN_USER: ${ADMIN_USER:-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      SESSION_SECRET: ${SESSION_SECRET:-}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      REDACT_SENSITIVE_HEADERS: ${REDACT_SENSITIVE_HEADERS:-true}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      MAX_BODY_BYTES: ${MAX_BODY_BYTES:-2097152}
+      MAX_DECOMPRESSED_BYTES: ${MAX_DECOMPRESSED_BYTES:-8388608}
+      FLOW_LIMIT: ${FLOW_LIMIT:-5000}
+    volumes:
+      - ${HOST_DATA_DIR:-./data}:/data
+    networks:
+      lan:
+        ipv4_address: ${CONTAINER_IP:-192.168.0.200}
+    restart: unless-stopped
+    stop_grace_period: 15s
+
+networks:
+  lan:
+    external: true

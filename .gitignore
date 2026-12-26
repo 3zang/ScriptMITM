@@ -1,0 +1,7 @@
+.research/
+data/
+bin/
+.env
+$null
+*.log
+*.exe

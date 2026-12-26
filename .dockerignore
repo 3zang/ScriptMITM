@@ -1,0 +1,8 @@
+.git
+.github
+.research
+data
+bin
+.env
+$null
+*.log

@@ -1,0 +1,406 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>ScriptMitm 控制台</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div id="loginView" class="login-shell">
+    <form id="loginForm" class="login-card" autocomplete="off">
+      <div class="brand-mark">SM</div>
+      <h1>ScriptMitm</h1>
+      <p class="muted">透明代理控制台 · 请登录后管理流量与脚本规则</p>
+      <label class="field">
+        <span>管理员账号</span>
+        <input id="loginUser" name="username" type="text" value="admin" autocomplete="username" required>
+      </label>
+      <label class="field">
+        <span>管理员密码</span>
+        <input id="loginPassword" name="password" type="password" autocomplete="current-password" required>
+      </label>
+      <button id="loginButton" class="btn primary block" type="submit">登录控制台</button>
+      <div id="loginError" class="form-error hidden"></div>
+    </form>
+  </div>
+
+  <div id="appView" class="app hidden">
+    <aside class="sidebar">
+      <div class="sidebar-brand">
+        <div class="brand-mark small">SM</div>
+        <div>
+          <strong>ScriptMitm</strong>
+          <span id="versionLabel" class="version-label">v0.1.0</span>
+        </div>
+      </div>
+      <nav class="nav" aria-label="主导航">
+        <button class="nav-item active" data-view="overview"><span>◫</span>概览</button>
+        <button class="nav-item" data-view="flows"><span>⇄</span>网络请求</button>
+        <button class="nav-item" data-view="devices"><span>◉</span>设备</button>
+        <button class="nav-item" data-view="rules"><span>{ }</span>JS 规则</button>
+      </nav>
+      <div class="sidebar-foot">
+        <div class="gateway-chip">
+          <span class="dot online"></span>
+          <div>
+            <small>透明网关</small>
+            <strong id="sidebarGateway">192.168.0.200</strong>
+          </div>
+        </div>
+        <div class="user-line">
+          <span id="currentUser">admin</span>
+          <button id="logoutButton" class="link-button">退出</button>
+        </div>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div>
+          <h1 id="pageTitle">概览</h1>
+          <p id="pageSubtitle" class="muted">网关状态与最近流量</p>
+        </div>
+        <div class="topbar-actions">
+          <span id="wsBadge" class="badge neutral"><span class="dot"></span>实时连接中</span>
+          <button id="refreshButton" class="btn ghost">刷新</button>
+        </div>
+      </header>
+
+      <section id="view-overview" class="view">
+        <div class="stat-grid">
+          <article class="stat-card">
+            <span class="stat-label">捕获请求</span>
+            <strong id="statFlows">0</strong>
+            <small>Flow 总记录数</small>
+          </article>
+          <article class="stat-card">
+            <span class="stat-label">活跃设备</span>
+            <strong id="statDevices">0</strong>
+            <small>出现过请求的客户端</small>
+          </article>
+          <article class="stat-card">
+            <span class="stat-label">JS 规则</span>
+            <strong id="statRules">0</strong>
+            <small>已保存的拦截脚本</small>
+          </article>
+          <article class="stat-card">
+            <span class="stat-label">实时连接</span>
+            <strong id="statClients">0</strong>
+            <small>WebSocket 控制台</small>
+          </article>
+        </div>
+
+        <div class="overview-grid">
+          <article class="panel">
+            <div class="panel-head">
+              <div>
+                <h2>网关信息</h2>
+                <p class="muted">iPhone 只需把 Wi-Fi 网关改为容器 IP</p>
+              </div>
+              <span id="nftBadge" class="badge neutral">nftables</span>
+            </div>
+            <dl id="networkInfo" class="info-grid"></dl>
+          </article>
+          <article class="panel">
+            <div class="panel-head">
+              <div>
+                <h2>运行状态</h2>
+                <p class="muted">数据面与安全策略</p>
+              </div>
+            </div>
+            <dl id="runtimeInfo" class="info-grid"></dl>
+          </article>
+        </div>
+
+        <article class="panel">
+          <div class="panel-head">
+            <div>
+              <h2>最近请求</h2>
+              <p class="muted">实时显示通过透明网关的流量</p>
+            </div>
+            <button class="btn ghost small" data-go-view="flows">查看全部</button>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>时间</th>
+                  <th>设备</th>
+                  <th>方法</th>
+                  <th>主机 / 路径</th>
+                  <th>状态</th>
+                  <th>耗时</th>
+                  <th>标记</th>
+                </tr>
+              </thead>
+              <tbody id="recentFlowsBody"></tbody>
+            </table>
+          </div>
+        </article>
+      </section>
+
+      <section id="view-flows" class="view hidden">
+        <form id="flowFilterForm" class="filter-bar panel">
+          <input id="flowQuery" type="search" placeholder="搜索主机、路径、状态、错误…">
+          <input id="flowHost" type="text" placeholder="主机包含…">
+          <input id="flowClient" type="text" placeholder="客户端 IP">
+          <select id="flowMethod">
+            <option value="">全部方法</option>
+            <option>GET</option><option>POST</option><option>PUT</option>
+            <option>PATCH</option><option>DELETE</option><option>HEAD</option>
+          </select>
+          <select id="flowStatus">
+            <option value="">全部状态</option>
+            <option value="2xx">2xx</option>
+            <option value="3xx">3xx</option>
+            <option value="4xx">4xx</option>
+            <option value="5xx">5xx</option>
+          </select>
+          <button class="btn primary" type="submit">筛选</button>
+          <button id="flowResetButton" class="btn ghost" type="button">重置</button>
+          <button id="clearFlowsButton" class="btn danger" type="button">清空记录</button>
+        </form>
+
+        <article class="panel flush">
+          <div class="panel-head padded">
+            <div>
+              <h2>请求列表</h2>
+              <p id="flowCountLabel" class="muted">0 条记录</p>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table clickable">
+              <thead>
+                <tr>
+                  <th>时间</th>
+                  <th>设备</th>
+                  <th>方法</th>
+                  <th>主机 / 路径</th>
+                  <th>状态</th>
+                  <th>耗时</th>
+                  <th>规则命中</th>
+                  <th>标记</th>
+                </tr>
+              </thead>
+              <tbody id="flowsBody"></tbody>
+            </table>
+          </div>
+          <div class="pager">
+            <button id="prevPageButton" class="btn ghost small">上一页</button>
+            <span id="pageInfo" class="muted">第 1 页</span>
+            <button id="nextPageButton" class="btn ghost small">下一页</button>
+          </div>
+        </article>
+      </section>
+
+      <section id="view-devices" class="view hidden">
+        <article class="panel flush">
+          <div class="panel-head padded">
+            <div>
+              <h2>客户端设备</h2>
+              <p class="muted">根据源 IP 自动聚合，最多展示最近 5000 条 Flow</p>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>客户端 IP</th>
+                  <th>请求</th>
+                  <th>错误</th>
+                  <th>拦截 / 透传</th>
+                  <th>最近访问</th>
+                  <th>访问主机</th>
+                  <th>User-Agent</th>
+                </tr>
+              </thead>
+              <tbody id="devicesBody"></tbody>
+            </table>
+          </div>
+        </article>
+      </section>
+
+      <section id="view-rules" class="view hidden">
+        <div class="rules-toolbar">
+          <div>
+            <h2>JavaScript 规则</h2>
+            <p class="muted">按优先级从高到低执行，支持修改请求、响应或直接返回伪造响应。</p>
+          </div>
+          <button id="newRuleButton" class="btn primary">＋ 新建规则</button>
+        </div>
+        <div id="rulesList" class="rules-list"></div>
+      </section>
+    </main>
+  </div>
+
+  <div id="drawerOverlay" class="drawer-overlay hidden">
+    <aside id="flowDrawer" class="drawer">
+      <div class="drawer-head">
+        <div>
+          <div id="drawerTitle" class="drawer-title">请求详情</div>
+          <div id="drawerSubtitle" class="muted"></div>
+        </div>
+        <button id="drawerClose" class="icon-button" aria-label="关闭">✕</button>
+      </div>
+      <div class="tabs" id="drawerTabs">
+        <button class="tab active" data-tab="overview">概览</button>
+        <button class="tab" data-tab="request">请求</button>
+        <button class="tab" data-tab="response">响应</button>
+        <button class="tab" data-tab="tls">TLS 与规则</button>
+      </div>
+      <div id="drawerContent" class="drawer-content"></div>
+    </aside>
+  </div>
+
+  <div id="ruleModal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div>
+          <h2 id="ruleModalTitle">新建规则</h2>
+          <p class="muted">脚本在 Goja 沙箱中运行，单条规则有超时限制</p>
+        </div>
+        <button id="ruleModalClose" class="icon-button" aria-label="关闭">✕</button>
+      </div>
+      <form id="ruleForm" class="rule-form">
+        <div class="form-row two">
+          <label class="field">
+            <span>规则名称</span>
+            <input id="ruleName" type="text" maxlength="120" required placeholder="例如：给 API 请求加请求头">
+          </label>
+          <label class="field">
+            <span>优先级（越大越先执行）</span>
+            <input id="rulePriority" type="number" value="100">
+          </label>
+        </div>
+        <div class="form-row three">
+          <label class="field checkbox-field">
+            <input id="ruleEnabled" type="checkbox" checked>
+            <span>启用规则</span>
+          </label>
+          <label class="field">
+            <span>超时（毫秒，0=默认）</span>
+            <input id="ruleTimeout" type="number" min="0" value="0">
+          </label>
+          <label class="field">
+            <span>脚本模板</span>
+            <select id="ruleTemplate">
+              <option value="">选择示例…</option>
+              <option value="header">添加请求头</option>
+              <option value="json-response">修改 JSON 响应</option>
+              <option value="mock">直接伪造响应</option>
+              <option value="block">阻止请求</option>
+            </select>
+          </label>
+        </div>
+
+        <fieldset class="fieldset">
+          <legend>匹配条件</legend>
+          <div class="form-row two">
+            <label class="field">
+              <span>主机（精确匹配，支持 *.example.com）</span>
+              <input id="ruleHost" type="text" placeholder="api.example.com">
+            </label>
+            <label class="field">
+              <span>主机正则</span>
+              <input id="ruleHostRegex" type="text" placeholder="^api\\.example\\.com$">
+            </label>
+          </div>
+          <div class="form-row two">
+            <label class="field">
+              <span>方法（逗号分隔）</span>
+              <input id="ruleMethods" type="text" placeholder="GET, POST">
+            </label>
+            <label class="field">
+              <span>路径正则</span>
+              <input id="rulePathRegex" type="text" placeholder="^/api/v[0-9]+/">
+            </label>
+          </div>
+          <label class="field">
+            <span>客户端 IP / CIDR（逗号分隔）</span>
+            <input id="ruleClients" type="text" placeholder="192.168.0.60, 192.168.0.0/24">
+          </label>
+        </fieldset>
+
+        <label class="field">
+          <span>脚本代码</span>
+          <textarea id="ruleScript" class="code-editor" spellcheck="false" rows="18"></textarea>
+        </label>
+
+        <details class="test-panel">
+          <summary>测试规则（不会发送真实网络请求）</summary>
+          <div class="form-row two">
+            <label class="field">
+              <span>测试阶段</span>
+              <select id="testPhase">
+                <option value="request">onRequest</option>
+                <option value="response">onResponse</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>客户端 IP</span>
+              <input id="testClientIp" type="text" value="192.168.0.60">
+            </label>
+          </div>
+          <div class="form-row three">
+            <label class="field">
+              <span>方法</span>
+              <input id="testMethod" type="text" value="GET">
+            </label>
+            <label class="field">
+              <span>主机</span>
+              <input id="testHost" type="text" value="api.example.com">
+            </label>
+            <label class="field">
+              <span>路径</span>
+              <input id="testPath" type="text" value="/api/v1/items">
+            </label>
+          </div>
+          <label class="field">
+            <span>完整 URL（可选）</span>
+            <input id="testUrl" type="text" value="https://api.example.com/api/v1/items">
+          </label>
+          <div class="form-row two">
+            <label class="field">
+              <span>请求头（每行 Key: Value）</span>
+              <textarea id="testRequestHeaders" rows="3" placeholder="Content-Type: application/json"></textarea>
+            </label>
+            <label class="field">
+              <span>请求体</span>
+              <textarea id="testRequestBody" rows="3" placeholder='{"hello":"world"}'></textarea>
+            </label>
+          </div>
+          <div class="form-row three">
+            <label class="field">
+              <span>响应状态码</span>
+              <input id="testResponseStatus" type="number" value="200">
+            </label>
+            <label class="field">
+              <span>响应头（每行 Key: Value）</span>
+              <textarea id="testResponseHeaders" rows="3">Content-Type: application/json</textarea>
+            </label>
+            <label class="field">
+              <span>响应体</span>
+              <textarea id="testResponseBody" rows="3">{"ok":true}</textarea>
+            </label>
+          </div>
+          <div class="test-actions">
+            <button id="runRuleTestButton" class="btn ghost" type="button">运行测试</button>
+            <span id="testStatus" class="muted"></span>
+          </div>
+          <pre id="testResult" class="test-result hidden"></pre>
+        </details>
+
+        <div class="modal-actions">
+          <button id="ruleCancelButton" class="btn ghost" type="button">取消</button>
+          <button id="ruleSaveButton" class="btn primary" type="submit">保存规则</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/app.js"></script>
+</body>
+</html>
